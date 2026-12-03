@@ -15,21 +15,13 @@
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest"><img src="https://img.shields.io/github/v/release/ExplosiveCoderflome/AI-Novel-Writing-Assistant?style=flat-square&amp;label=Windows%20%E6%A1%8C%E9%9D%A2%E7%89%88&amp;color=17556b" alt="最新桌面版本" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-17556b?style=flat-square" alt="AGPL-3.0 许可证" /></a>
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX%20DO-%E7%A4%BE%E5%8C%BA-FDD835?style=flat-square&amp;labelColor=222" alt="LINUX DO 社区" /></a>
-  <a href="./package.json"><img src="https://img.shields.io/badge/Monorepo-pnpm%20workspace-3C873A?style=flat-square" alt="Monorepo · pnpm workspace" /></a>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Frontend-React%20%2B%20Vite-61DAFB?style=flat-square" alt="前端 · React + Vite" />
-  <img src="https://img.shields.io/badge/Backend-Express%20%2B%20Prisma-111827?style=flat-square" alt="后端 · Express + Prisma" />
   <img src="https://img.shields.io/badge/AI-LangChain-0EA5E9?style=flat-square" alt="AI · LangChain" />
   <img src="https://img.shields.io/badge/Agent-LangGraph-7C3AED?style=flat-square" alt="Agent · LangGraph" />
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Editor-Plate-7C3AED?style=flat-square" alt="编辑器 · Plate" />
-  <img src="https://img.shields.io/badge/Database-SQLite%20%2B%20PostgreSQL-111827?style=flat-square" alt="数据库 · SQLite + PostgreSQL" />
   <img src="https://img.shields.io/badge/RAG-Qdrant-E63946?style=flat-square" alt="向量检索 · Qdrant" />
-  <img src="https://img.shields.io/badge/Desktop-Electron-47848F?style=flat-square" alt="桌面端 · Electron" />
 </p>
 
 <p align="center">
@@ -44,15 +36,6 @@
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues">问题反馈</a>
 </p>
 
-<p align="center"><sub>This project is tested with BrowserStack.</sub></p>
-
-<p align="center">
-
-[![Powered by DartNode](https://dartnode.com/branding/DN-Open-Source-sm.png)](https://dartnode.com "Powered by DartNode - Free VPS for Open Source")
-
-<!-- Verified on DartNode: DNOS-0F4D2E99 -->
-
-</p>
 
 ---
 
@@ -64,30 +47,33 @@
 
 ## 最新更新
 
-### 2026-11-27 · v0.8.13
-
-#### 新增
-
-- 知识库检索设置可分别测试向量模型和向量数据库连接，查看结果与耗时；更换服务来源时须填写对应密钥，免密服务可直接测试。
+### 2026-12-03 · v0.8.14
 
 #### 修复
 
-- 导出全书 TXT 或分章 ZIP 前需要确认稿件时，会显示具体原因，并提供“打开完稿检查”入口。
-- Ollama 连接测试或刷新模型列表遇到网络连接失败时，会提示检查服务启动状态和 API 地址，并说明本机默认服务可不填写密钥。
-- 修文预检与实际执行采用一致的修改范围，保留原有整章修文额度。
-
-#### 致谢
-
-- 感谢 [@cyssayyes-source](https://github.com/cyssayyes-source) 通过 [PR #280](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/pull/280) 实现知识库连接测试，也感谢 [@HuiJiOnGit](https://github.com/HuiJiOnGit) 在 [#59](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues/59) 中提出独立测试嵌入模型连接的建议。
-- 感谢 [@L-H56](https://github.com/L-H56) 在 [#301](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues/301) 中反馈完本作品下载问题。
-- 感谢 [@hkjhskah](https://github.com/hkjhskah) 在 [#257](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues/257) 中提供开书阶段的异常反馈和截图。
-
-修文范围一致性改进对应维护者 [@ExplosiveCoderflome](https://github.com/ExplosiveCoderflome) 的内部排查记录 [#302](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues/302)。
+- 取消正在运行的自动导演任务时，后端服务不再因执行租约失效而异常退出。
+- 服务异常中断并重启后，会自动清理已取消或已结束的新导演残留正文作业，并释放未完成作业的旧占用，避免整本书一直卡在“运行中”而无法继续写作或修改角色资料。
+- 章节任务单与场景卡在生成后等待确认期间，不再因读取卷规划而被空白章节记录覆盖，避免确认时出现版本冲突报错或任务单丢失。
 
 [查看完整更新历史](docs/releases/release-notes.md) · [角色功能开发计划](docs/plans/character-system-upgrade-plan.md) · [查看已发布的桌面安装包](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-正式桌面版以 GitHub Release 的 **v0.8.13** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
+正式桌面版以 GitHub Release 的 **v0.8.14** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
 
+
+
+## 赞助与支持
+
+感谢以下赞助商对本项目的支持：
+
+<p align="center">
+  <a href="https://www.blacksmith.sh/"><img src="./assets/sponsors/blacksmith-powered.png" alt="CI powered by Blacksmith" height="72" /></a>
+  <a href="https://dartnode.com"><img src="./assets/sponsors/dartnode-powered.png" alt="Powered by DartNode" height="72" /></a>
+  <a href="https://www.vultr.com/"><img src="./assets/sponsors/vultr.svg" alt="Powered by Vultr" height="72" /></a>
+</p>
+
+<p align="center">This project is tested with <a href="https://www.browserstack.com/">BrowserStack</a>. Documentation powered by <a href="https://mintlify.com">Mintlify</a>.</p>
+
+<!-- Verified on DartNode: DNOS-0F4D2E99 -->
 
 
 ## 现在已经能做什么
