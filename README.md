@@ -47,7 +47,7 @@
 
 ## 最新更新
 
-### 2026-12-08
+### 2026-12-08 · v0.9.1
 
 #### 新增
 
@@ -65,11 +65,12 @@
 - 对话中的短篇要求可转入短篇创作，保留故事方向、作者要求、创作语言、参考作品及「同题仿写／结构借鉴」选择。
 - 完整短篇在书架显示实际正文字数和完成进度，后续修订失败不影响作品完成状态。
 - 短篇修订未产生变化时可直接继续修改，并显示修改进度；中途失败保留已生成内容，便于接续完成。
-- 提示词工作台可查看短篇修订的示例提示词。
+- 提示词工作台可查看对话开书、整书修改、资料查证和短篇修订的示例提示词。
+- 书架的 V2 导演作品卡片按已写章节和作品状态显示摘要。手机端的对话开书页面使用与其他创作页一致的宽度限制。
 
 [查看完整更新历史](docs/releases/release-notes.md) · [角色功能开发计划](docs/plans/character-system-upgrade-plan.md) · [查看已发布的桌面安装包](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-正式桌面版以 GitHub Release 的 **v0.9.0** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.8.14`、`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
+正式桌面版以 GitHub Release 的 **v0.9.1** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.9.0`、`v0.8.14`、`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
 
 ## 赞助与支持
 
