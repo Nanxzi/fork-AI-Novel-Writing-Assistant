@@ -44,9 +44,6 @@ All you need to start is an idea. Director V2 connects your story direction, cha
 
 ![Chapter execution: read the prose and open generation and review actions](./images/write/章节执行.png)
 
-> [!TIP]
-> **Star this repo first so you can find it again.** Your star also helps more long-form authors discover it on GitHub. For new-release notifications, use Watch → Custom → Releases. Prefer not to install yet? Try the [live demo](https://demo.biznovelstudio.com), or join the [forum](https://community.biznovelstudio.com).
-
 [What's new](#whats-new) · [What it can do](#what-it-can-do-today) · [The author stays in control](#the-author-stays-in-control) · [How Director V2 works](#how-director-v2-works) · [Quick start](#quick-start) · [Feature preview](#feature-preview) · [Documentation](#documentation) · [Contributing](#contributing)
 
 ## What's new
@@ -468,7 +465,7 @@ The V2 kernel lives in `server/src/modules/director/`, with business capabilitie
 
 ## Related projects
 
-- [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill): a long-form Chinese novel production Skill for Codex. If you prefer working inside a coding tool, you can hand book creation, book analysis, planning, prose, and revision to Codex following the Skill workflow, with artifacts saved as local Markdown / YAML files you can read, edit, and back up directly.
+- [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill): a portable Agent Skill for long-form fiction in English and Chinese (Codex, Claude Code, Gemini CLI and other Agent Skills clients). If you prefer working inside a coding tool, you can hand book creation, half-written manuscript takeover, book analysis, planning, prose, and revision to your assistant following the Skill workflow — tracing plot evidence against source lines and checking continuity while originals stay untouched — with artifacts saved as local Markdown / YAML files you can read, edit, and back up directly.
 
 ## Contributing
 
@@ -496,13 +493,11 @@ To talk about writing experience, the AI Director, or project development, scan 
 | --- | --- |
 | <img src="./images/群2.png" alt="QQ group QR code" width="240" /> | <img src="./images/c838dd8eb412d6fde536b2a43f53e95.jpg" alt="Alipay support QR code" width="240" /> |
 
-### Writing in Codex: Ani Book Skill
+### Writing in your agent tool: Ani Book Skill
 
-If you would rather advance a long-form novel inside Codex's local file workspace, check out the companion [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill), which plans, writes, and reviews through staged artifacts. This repository provides the visual studio; choose whichever entry point fits your habits.
+If you would rather advance a long-form novel inside the local file workspace of Codex, Claude Code or a similar tool — in English or Chinese, including taking over a half-written manuscript — check out the companion [Ani Book Skill](https://github.com/ExplosiveCoderflome/ani-book-skill), which plans, writes, and reviews through staged artifacts. This repository provides the visual studio; choose whichever entry point fits your habits.
 
 ## Star history
-
-If this studio helps you, a ⭐ Star adds one more point to this curve.
 
 [![Star History Chart](https://api.star-history.com/svg?repos=ExplosiveCoderflome/AI-Novel-Writing-Assistant&type=Date)](https://star-history.com/#ExplosiveCoderflome/AI-Novel-Writing-Assistant&Date)
 
