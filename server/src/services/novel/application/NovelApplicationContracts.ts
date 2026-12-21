@@ -14,6 +14,8 @@ export interface NovelApplicationServices {
   updateNovel: NovelApplicationMethod;
   deleteNovel: NovelApplicationMethod;
   listChapters: NovelApplicationMethod;
+  getChapterCatalog: NovelApplicationMethod;
+  getChapterById: NovelApplicationMethod;
   createChapter: NovelApplicationMethod;
   updateChapter: NovelApplicationMethod;
   deleteChapter: NovelApplicationMethod;
@@ -31,7 +33,10 @@ export interface NovelApplicationServices {
   listNovelSnapshots: NovelApplicationMethod;
   listChapterSnapshots: NovelApplicationMethod;
   getChapterSnapshot: NovelApplicationMethod;
+  previewRestoreFromSnapshot: NovelApplicationMethod;
   restoreFromSnapshot: NovelApplicationMethod;
+  listPendingSnapshotRestoreFollowUps: NovelApplicationMethod;
+  retrySnapshotRestoreFollowUps: NovelApplicationMethod;
   createOutlineStream: NovelApplicationMethod;
   createStructuredOutlineStream: NovelApplicationMethod;
   createChapterStream: NovelApplicationMethod;
@@ -139,6 +144,8 @@ export const novelApplicationServiceMethodNames = [
   "updateNovel",
   "deleteNovel",
   "listChapters",
+  "getChapterCatalog",
+  "getChapterById",
   "createChapter",
   "updateChapter",
   "deleteChapter",
@@ -154,7 +161,10 @@ export const novelApplicationServiceMethodNames = [
   "checkCharacterAgainstWorld",
   "createNovelSnapshot",
   "listNovelSnapshots",
+  "previewRestoreFromSnapshot",
   "restoreFromSnapshot",
+  "listPendingSnapshotRestoreFollowUps",
+  "retrySnapshotRestoreFollowUps",
   "createOutlineStream",
   "createStructuredOutlineStream",
   "createChapterStream",

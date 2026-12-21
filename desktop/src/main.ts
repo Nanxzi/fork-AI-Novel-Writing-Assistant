@@ -13,8 +13,18 @@ import {
   importLegacyDatabaseFromPath,
   resolveSuggestedLegacyDatabasePath,
 } from "./runtime/dataImport";
+import {
+  BackupLimitError,
+  createBackupRestoreRelaunchArgs,
+  exportDesktopDataBackup,
+  extractPendingBackupRestorePath,
+  getDesktopDataBackupSnapshot,
+  inspectDesktopDataBackup,
+  resolveDesktopFullBackupRoot,
+  restoreDesktopDataBackupFromPath,
+} from "./runtime/dataBackup";
 import { appendDesktopLog, cleanupDesktopLogs, logDesktopError } from "./runtime/logging";
-import { resolveDesktopServerPort, startDesktopServer } from "./runtime/server";
+import { resolveDesktopServerPort, startDesktopServer, type DesktopServerHandle } from "./runtime/server";
 import { configureDesktopAccessToken } from "./runtime/access";
 import {
   isPortableDesktopRuntime,
@@ -23,6 +33,7 @@ import {
   resolveDesktopRuntimeConfig,
   resolveDesktopUpdateChannel,
   resolveDesktopWindowIcon,
+  resolveRendererClientDistDir,
   resolveRendererDevUrl,
   resolveRendererIndexHtml,
 } from "./runtime/paths";
@@ -41,6 +52,10 @@ import {
   MIN_WINDOW_WIDTH,
 } from "./runtime/preferences/windowState";
 import { createDesktopLocalePreference } from "./runtime/locale";
+import {
+  readDesktopLanAccessPreference,
+  writeDesktopLanAccessPreference,
+} from "./runtime/preferences/lanAccess";
 
 const APP_USER_MODEL_ID = "com.ai-novel.desktop";
 const LIGHT_WINDOW_BACKGROUND = "#ffffff";
@@ -49,6 +64,15 @@ const BOOTSTRAP_CHANNEL = "desktop:bootstrap-state-changed";
 const UPDATER_CHANNEL = "desktop:updater-state-changed";
 const desktopLocale = createDesktopLocalePreference(resolveDesktopAppDataDir());
 const nativeText = desktopLocale.text;
+
+async function withBackupLimitMessage<T>(operation: () => T | Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (!(error instanceof BackupLimitError)) throw error;
+    throw new Error(nativeText(error.reason === "files" ? "backupFileLimit" : "backupSizeLimit"));
+  }
+}
 const windowStateStore = createWindowStateStore(
   path.join(resolveDesktopAppDataDir(), "preferences", "window-state.json"),
 );
@@ -76,6 +100,7 @@ function readActiveDisplayWorkAreas() {
 let mainWindow: BrowserWindow | null = null;
 let splashWindow: BrowserWindow | null = null;
 let stopServer: (() => Promise<void>) | null = null;
+let desktopServer: DesktopServerHandle | null = null;
 let updaterController: DesktopUpdaterController | null = null;
 let rendererReady = false;
 let appShellReady = false;
@@ -88,6 +113,19 @@ let initialUpdateCheckScheduled = false;
 function relaunchApp(extraArgs?: string[]): void {
   app.relaunch({ args: extraArgs ?? createSanitizedRelaunchArgs() });
   app.exit(0);
+}
+
+function getDesktopLanAccessSnapshot() {
+  const preference = readDesktopLanAccessPreference();
+  const running = desktopServer?.host === "0.0.0.0";
+  return {
+    supported: app.isPackaged,
+    enabled: preference.enabled,
+    running,
+    restartRequired: preference.enabled !== running,
+    url: running ? desktopServer?.lanUrl ?? null : null,
+    accessToken: running ? process.env.AI_NOVEL_ACCESS_TOKEN ?? null : null,
+  };
 }
 
 function appendBootstrapStage(stage: string, detail: string): void {
@@ -234,6 +272,7 @@ function createMainWindow(port: number): BrowserWindow {
   });
   runtimeConfig.accessToken = configureDesktopAccessToken(app.isPackaged);
   runtimeConfig.uiLocale = desktopLocale.get();
+  runtimeConfig.uiFontSize = desktopLocale.getFontSize();
   process.env.AI_NOVEL_DESKTOP_RUNTIME = JSON.stringify(runtimeConfig);
   const windowIcon = resolveDesktopWindowIcon();
   const savedWindowState = windowStateStore.read(readActiveDisplayWorkAreas());
@@ -428,7 +467,27 @@ function createSplashWindow(): BrowserWindow {
   return window;
 }
 
+function readDesktopSystemLocales(): string[] {
+  const locales: string[] = [];
+  try {
+    const preferred = app.getPreferredSystemLanguages?.();
+    if (Array.isArray(preferred)) {
+      for (const item of preferred) {
+        if (typeof item === "string" && item.trim()) locales.push(item);
+      }
+    }
+  } catch { /* Unavailable before ready or on restricted environments. */ }
+  try {
+    const primary = app.getLocale?.();
+    if (typeof primary === "string" && primary.trim() && !locales.includes(primary)) {
+      locales.push(primary);
+    }
+  } catch { /* Unavailable before ready or on restricted environments. */ }
+  return locales;
+}
+
 async function bootstrapDesktopApp(): Promise<void> {
+  desktopLocale.applySystemLocalesIfUnset(readDesktopSystemLocales());
   appendBootstrapStage("app-ready", "Electron app reported ready.");
   cleanupDesktopLogs();
   setBootstrapSnapshot(createBootstrapSnapshot({
@@ -463,20 +522,49 @@ async function bootstrapDesktopApp(): Promise<void> {
     importLegacyDatabaseFromPath(pendingImportPath);
   }
 
-  const port = await resolveDesktopServerPort({ isPackaged: app.isPackaged });
+  const pendingBackupRestorePath = extractPendingBackupRestorePath(process.argv);
+  if (pendingBackupRestorePath) {
+    appendDesktopLog("desktop.data-backup", `Applying pending full backup restore from ${pendingBackupRestorePath}.`);
+    setBootstrapSnapshot(createBootstrapSnapshot({
+      state: "launching",
+      stage: "splash-shown",
+      title: nativeText("restoringBackup"),
+      detail: nativeText("restoringBackupDetail"),
+      canRetry: false,
+    }));
+    restoreDesktopDataBackupFromPath(pendingBackupRestorePath);
+  }
+
+  const lanAccessPreference = readDesktopLanAccessPreference();
+  const port = await resolveDesktopServerPort({
+    isPackaged: app.isPackaged,
+    lanAccessEnabled: lanAccessPreference.enabled,
+  });
   mainWindow = createMainWindow(port);
   mainWindow.on("closed", () => {
     mainWindow = null;
     mainWindowShown = false;
   });
 
-  appendBootstrapStage("server-starting", `Starting desktop server on 127.0.0.1:${port}.`);
+  appendBootstrapStage(
+    "server-starting",
+    `Starting desktop server on ${lanAccessPreference.enabled ? "the local network" : "127.0.0.1"}:${port}.`,
+  );
   updateBootstrapProgress();
 
-  const server = await startDesktopServer({ isPackaged: app.isPackaged, port });
-  stopServer = server.stop;
+  const server = await startDesktopServer({
+    isPackaged: app.isPackaged,
+    port,
+    lanAccessEnabled: lanAccessPreference.enabled,
+    clientDistDir: resolveRendererClientDistDir(),
+  });
+  desktopServer = server;
+  stopServer = async () => {
+    await server.stop();
+    desktopServer = null;
+  };
   serverHealthy = true;
-  appendBootstrapStage("server-healthy", `Desktop server is healthy on 127.0.0.1:${server.port}.`);
+  appendBootstrapStage("server-healthy", `Desktop server is healthy on ${server.host}:${server.port}.`);
   updateBootstrapProgress();
 }
 
@@ -528,9 +616,95 @@ function registerDesktopIpcHandlers(): void {
     (event as { returnValue: unknown }).returnValue = desktopLocale.get();
   });
   ipcMain.handle("desktop:set-ui-locale", (_event, locale: unknown) => desktopLocale.set(locale));
+  ipcMain.on("desktop:get-ui-font-size", (event) => {
+    event.returnValue = desktopLocale.getFontSize();
+  });
+  ipcMain.handle("desktop:set-ui-font-size", (_event, size: unknown) => desktopLocale.setFontSize(size));
   ipcMain.handle("desktop:get-bootstrap-snapshot", () => desktopBootstrapStore.getSnapshot());
   ipcMain.handle("desktop:get-updater-snapshot", () => desktopUpdaterStore.getSnapshot());
   ipcMain.handle("desktop:get-data-import-snapshot", () => getDesktopDataImportSnapshot());
+  ipcMain.handle("desktop:get-data-backup-snapshot", () => getDesktopDataBackupSnapshot());
+  ipcMain.handle("desktop:get-lan-access-snapshot", () => getDesktopLanAccessSnapshot());
+  ipcMain.handle("desktop:set-lan-access-enabled", (_event, enabled: unknown) => {
+    if (typeof enabled !== "boolean") {
+      throw new Error("局域网访问开关无效。");
+    }
+    writeDesktopLanAccessPreference({ enabled });
+    return getDesktopLanAccessSnapshot();
+  });
+  ipcMain.handle("desktop:open-data-backup-directory", () => {
+    const dir = resolveDesktopFullBackupRoot();
+    fs.mkdirSync(dir, { recursive: true });
+    return shell.openPath(dir);
+  });
+  ipcMain.handle("desktop:export-data-backup", async () => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const suggestedName = `Biz-Novel-Studio-backup-${stamp}.zip`;
+    const result = await dialog.showSaveDialog({
+      title: nativeText("saveDataBackupTitle"),
+      defaultPath: path.join(app.getPath("downloads"), suggestedName),
+      filters: [{ name: nativeText("backupArchive"), extensions: ["zip"] }],
+    });
+    if (result.canceled || !result.filePath) {
+      return { cancelled: true };
+    }
+    const target = result.filePath;
+    const exported = await withBackupLimitMessage(() => exportDesktopDataBackup(target, {
+      appVersion: app.getVersion(),
+    }));
+    return {
+      cancelled: false,
+      ...exported,
+    };
+  });
+  ipcMain.handle("desktop:import-data-backup", async () => {
+    const dialogResult = await dialog.showOpenDialog({
+      title: nativeText("selectDataBackupTitle"),
+      buttonLabel: nativeText("selectDataBackupButton"),
+      defaultPath: app.getPath("downloads"),
+      filters: [
+        { name: nativeText("backupArchive"), extensions: ["zip"] },
+        { name: nativeText("allFiles"), extensions: ["*"] },
+      ],
+      properties: ["openFile"],
+    });
+    if (dialogResult.canceled || dialogResult.filePaths.length === 0) {
+      return { scheduled: false, cancelled: true };
+    }
+    const [selectedPath] = dialogResult.filePaths;
+    const inspection = await withBackupLimitMessage(() => inspectDesktopDataBackup(selectedPath));
+    const backupDirectory = resolveDesktopFullBackupRoot();
+    const confirmation = await dialog.showMessageBox({
+      type: "warning",
+      title: nativeText("restoreBackupTitle"),
+      message: nativeText("restoreBackupMessage"),
+      detail: nativeText("restoreBackupDetail", {
+        sourcePath: inspection.filePath,
+        exportedAt: inspection.exportedAt,
+        appVersion: inspection.appVersion,
+        novelCount: String(inspection.novelCount),
+        outlineCount: String(inspection.outlineCount),
+        imageCount: String(inspection.imageFileCount),
+        backupDirectory,
+      }),
+      buttons: [nativeText("restoreAndRestart"), nativeText("cancel")],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) {
+      return { scheduled: false, cancelled: true };
+    }
+    const relaunchArgs = createBackupRestoreRelaunchArgs(inspection.filePath, process.argv);
+    setTimeout(() => {
+      relaunchApp(relaunchArgs);
+    }, 150);
+    return {
+      scheduled: true,
+      cancelled: false,
+      sourcePath: inspection.filePath,
+    };
+  });
   ipcMain.handle("desktop:check-for-updates", async () => {
     await updaterController?.checkForUpdates();
     return desktopUpdaterStore.getSnapshot();

@@ -73,6 +73,7 @@ const integrationTests = new Set([
   "gateProcessRecoverySqlite.test.js",
   "gateService.test.js",
   "openRunSwitchSqlite.test.js",
+  "openingRetryModelsSqlite.test.js",
   "planningInventorySqlite.test.js",
   "missingVolumeStrategySqlite.test.js",
   "processRecoverySqlite.test.js",
@@ -94,6 +95,20 @@ const integrationTests = new Set([
   "promptWorkbench.test.js",
   "ragCompatibilityBootstrap.test.js",
   "runtimeMigrations.test.js",
+  "issue414BetaIntegrationSqlite.test.js",
+  "issue450ArtifactStatusSqlite.test.js",
+  "issue415Stage1WriteGuardSqlite.test.js",
+  "issue415VolumeSyncSqlite.test.js",
+  "issue415Stage2CrossStageImpactSqlite.test.js",
+  "issue415Stage3DialogueFeedbackSqlite.test.js",
+  "issue415Stage4LongFormSimulationSqlite.test.js",
+  "v2WorkbenchBugs20261215Sqlite.test.js",
+  "v2Stage1WorkspaceStatusAndDeltaSqlite.test.js",
+  "v2Stage1HomeOverviewSqlite.test.js",
+  "v2Stage1OnDemandChapterLoadingSqlite.test.js",
+  "v2Stage2ChapterSyncAndEvidenceSqlite.test.js",
+  "v2Stage2HistoryExtractSqlite.test.js",
+  "v2BatchStageSummarySqlite.test.js",
 ]);
 
 function listTestFiles(directory) {
@@ -116,12 +131,9 @@ function selectTestFiles(mode) {
     return files;
   }
   const allFiles = discovered.filter(file => !pgLiveTests.has(path.basename(file)));
-  if (mode === "integration") {
-    return allFiles.filter((file) => integrationTests.has(path.basename(file)));
-  }
-  if (mode === "fast") {
-    return allFiles.filter((file) => !integrationTests.has(path.basename(file)));
-  }
+  const isIntegration = file => testKey(file).startsWith("e2e/") || integrationTests.has(path.basename(file));
+  if (mode === "integration") return allFiles.filter(isIntegration);
+  if (mode === "fast") return allFiles.filter(file => !isIntegration(file));
   if (mode === "all") {
     return allFiles;
   }

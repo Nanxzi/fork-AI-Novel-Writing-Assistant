@@ -17,8 +17,9 @@ import {
   type AutoDirectorFollowUpSection,
 } from "@ai-novel/shared/types/autoDirectorValidation";
 import type { NovelWorkflowCheckpoint } from "@ai-novel/shared/types/novelWorkflow";
+import { shouldOfferOpeningRetry } from "../novelWorkflowTaskSummary";
 import type { TaskStatus } from "@ai-novel/shared/types/task";
-import { readDirectorReplacementTaskId } from "../../novel/director/state/DirectorStateReader";
+import { readDirectorReplacementTaskId, readDirectorTaskState, toDirectorTaskDataView } from "../../novel/director/state/DirectorStateReader";
 import {
   getDirectorLlmOptionsFromSeedPayload,
   type DirectorWorkflowSeedPayload,
@@ -60,6 +61,7 @@ function resolveAutoApprovalRecordReason(checkpointType: string | null | undefin
 }
 
 export interface RawFollowUpWorkflowRow {
+  directorVersion?: string | null;
   id: string;
   novelId: string | null;
   lane: string;
@@ -84,6 +86,7 @@ export interface RawFollowUpWorkflowRow {
 }
 
 export interface FollowUpWorkflowRow {
+  directorVersion?: string | null;
   id: string;
   novelId: string | null;
   lane: "auto_director";
@@ -190,7 +193,7 @@ function getExecutionScopeLabel(seedPayloadJson: string | null | undefined): str
 }
 
 function getCurrentModel(seedPayloadJson: string | null | undefined): string | null {
-  const llm = getDirectorLlmOptionsFromSeedPayload(parseWorkflowSeedPayload(seedPayloadJson));
+  const llm = getDirectorLlmOptionsFromSeedPayload(toDirectorTaskDataView(readDirectorTaskState({ seedPayloadJson })));
   const provider = typeof llm?.provider === "string" && llm.provider.trim() ? llm.provider.trim() : null;
   const model = typeof llm?.model === "string" && llm.model.trim() ? llm.model.trim() : null;
   if (provider && model) {
@@ -317,7 +320,9 @@ export function projectFollowUpItem(
     replacementTaskId,
     validationResult,
   });
-  const batchActionCodes = filterBatchActionCodes(section, resolved);
+  const openingRetry = shouldOfferOpeningRetry(row)
+    && (resolved.reason === "manual_recovery_required" || resolved.reason === "runtime_failed");
+  const batchActionCodes = openingRetry ? [] : filterBatchActionCodes(section, resolved);
 
   return {
     itemType: "task",
@@ -337,13 +342,14 @@ export function projectFollowUpItem(
     priority: resolved.priority,
     followUpSummary: buildFollowUpSummary(row, resolved),
     blockingReason: buildBlockingReason(row),
-    validationSummary,
+    validationSummary: openingRetry ? null : validationSummary,
     executionScope: executionScopeLabel,
     currentModel: getCurrentModel(row.seedPayloadJson),
-    availableActions: resolved.availableActions,
+    ...(openingRetry ? { openingRetry: true } : {}),
+    availableActions: openingRetry ? resolved.availableActions.filter(action => action.kind === "navigation") : resolved.availableActions,
     batchActionCodes,
     supportsBatch: batchActionCodes.length > 0,
-    channelCapabilities: {
+    channelCapabilities: openingRetry ? { dingtalk: false, wecom: false, feishu: false } : {
       dingtalk: resolved.channelCapabilities.dingtalk && getRuntimeChannelCapabilities(channelSettings).dingtalk,
       wecom: resolved.channelCapabilities.wecom && getRuntimeChannelCapabilities(channelSettings).wecom,
       ...(getRuntimeChannelCapabilities(channelSettings).feishu ? {feishu: resolved.channelCapabilities.feishu} : {}),

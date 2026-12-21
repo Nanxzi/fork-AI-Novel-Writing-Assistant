@@ -15,13 +15,15 @@
 - **会话作用域与持久化**：每场对话使用 `scopeKey = JSON.stringify(["director-book-opening", sessionId])` 存入 `AgentConversationTurn`，最近会话列表通过前缀查询聚合返回。
 - **入口恢复与会话隔离**：裸 `/novels/opening-chat` 在最近会话读取结束后恢复最近未立项对话；没有可恢复会话时创建新身份。参考开书必须使用新的会话身份。身份在进入时写入 URL，保留参考 ID 与贴近方式，不等首次发送。方案面板只读当前会话；其他会话的方案只能通过显式导航查看，不能把其内容借给当前会话立项。
 - **流结束与持久化顺序**：方案合并与轮次提交在 `agentReplyLive.during` 的完整回调内完成，`AgentConversationStore.startReply` 等待回调或失败状态保存后才发送终帧。`during` 自身只负责流内容采集与订阅清理，并不发送 `done`。终帧触发的读取必须能看到已提交方案或已保存失败状态；不能把模型停止输出当作业务提交完成。用延迟提交与提交失败场景验证这个合同。
-- **短篇与长篇边界**：AI 通过结构化 `narrativeForm` 判断作品形态，不使用关键词兜底。短篇方案没有长篇章数和前 30 章承诺，由右侧入口携带故事方向、作者约束、创作语言与参考拆书转到短篇创作，服务端拒绝将其立项为 V2 长篇。长篇的方案、确认输入和最终请求统一使用至少 12 章；读取旧的 10/11 章会话时只规范章数，保留对话与方案。
+- **短篇与长篇边界**：AI 通过结构化 `narrativeForm` 判断作品形态，不使用关键词兜底。短篇方案没有长篇章数、每章目标字数和前 30 章承诺，由右侧入口携带故事方向、作者约束、创作语言与参考拆书转到短篇创作，服务端拒绝将其立项为 V2 长篇。长篇的方案、确认输入和最终请求统一使用至少 12 章；读取旧的 10/11 章会话时只规范章数，保留对话与方案。
+- **书级每章目标字数约束（#425）**：长篇开书对话与右侧方案面板支持设置 `defaultChapterLength`（500–10000 字），立项时写入 `Novel.defaultChapterLength` 并随 `open_run` 的 `launchInput` 透传（在导演台「更多写作设置 → 作品设置」也可随时修改并在 `beforeOpen` 事务内持久化）。章节边界与执行合同生成时，以「单章已手改的 `targetWordCount` > 书级 `defaultChapterLength`」为锚点，通过 `constrainChapterTargetWordCount` 将模型产出的章节字数收束在 ±15% 区间并按比例缩放 `sceneCards`；写作上下文装配（`GenerationContextAssembler`）在单章无目标字数时同样回退到 `novel.defaultChapterLength`，保证后续规划、写作与验收共用同一篇幅口径而不覆盖作者单独定制的单章字数。
 - **短篇参考方式承接**：分流链接显式传递 `referenceClosenessMode`，短篇入口将其保存为参考选择的 `closenessMode`，进入任务与确认后的参考快照。不能用未消费的 `referenceMode=adaptation` 代替贴近方式，也不能只靠故事摘要传递作者的明确选择。
 - **渐进合并与目录白名单校验**：`mergeBookOpeningBrief` 在每轮只覆盖模型新产出的非空字段，保留前几轮已敲定的内容；`genreId` 与 `primaryStoryModeId` 必须严格匹配数据库真实 `NovelGenre` / `NovelStoryMode` 目录（允许按名称回退匹配真实 ID，拒绝编造 ID）。
 - **宽松解析与严格落盘的收束边界**：`streamStructuredPrompt` 在结构化输出解析阶段通过 `relaxGeneratedContentSchema` 放宽字符串长度限制，因此模型可能合法返回超过 `BOOK_OPENING_FIELD_LIMITS` 的字段（尤其是参考承接方案 `referenceCarryoverSummary`、定位 `positioning` 或 `quickReplies` / `missingNotes`）。`mergeBookOpeningBrief` 与 `buildOpeningTurnPayload` 必须在调用严格 Schema 校验前按共享常量 `BOOK_OPENING_FIELD_LIMITS` 截断文本并清理空项，避免单字段超长导致整轮成功输出被判失败或落盘后无法被 `parseOpeningTurnPayload` 读取；不直接放宽共享 Schema 上限，防止超长文本流入下游导演立项输入。
 - **失败原因可定位**：对话轮次异常失败时，服务端必须记录日志并通过 `formatBookOpeningTurnFailure` 将真实原因（含字段超限/格式校验错误或运行时报错摘要）写入失败轮次的 `replyText`，前端在 `status === "failed"` 时只在错误提示区展示一次，不与正文区重复渲染。
 - **防重复立项**：成功立项后，`launchedNovelId` 与 `launchedTitle` 会写回最新已完成轮次的 `resultPayloadJson`；若再次触发同一会话的 `launch`，直接返回已创建小说路由 `/lab/director/:novelId`。
 - **立项重试补存承接合同**。小说已创建且合同字段为空时，重试可在首个导演任务启动前补存仍匹配拆书和贴近方式的已采用合同。启动时校验开书输入和小说使用同一份合同。已保存的合同和已创建的导演任务快照继续沿用。
+- **立项前隔离试写一场戏（T14 + T15）**：在正式创建小说前，作者可在开书向导右侧打开「立项前试写一场戏」弹窗，基于当前已成型方案试写 300–600 字关键场景，自由切换叙事视角（第一人称 / 第三人称限知 / 第三人称全知）、叙事节奏（快节奏强钩子 / 稳健均衡 / 慢热重氛围）、目标篇幅、语气微调与指定开场切入。试写记录独立存储在 `AgentConversationTurn` 的 `scopeKey = JSON.stringify(["director-book-opening-trial", sessionId])`（与主对话前缀 `["director-book-opening",` 严格隔离，绝不混入 `listSessions`，绝不写入 `Novel`、`Chapter`、`Character`、`NovelWorkflowTask` 或 `DirectorNextRun`），支持保留最近 5 版（保护已采用版本）、双版并排对比、单版删除与一键清空。采用某版试写后，仅将该版的视角、节奏、语气与写作定调摘要作为指南注入 `buildOpeningConfirmRequest`（长篇 `styleTone` + `idea`）与短篇分流链接，绝不将试写样段硬写成正式第 1 章正文；立项后禁止继续在该会话新增试写或变更采用状态。试写 Prompt 统一注册为 `novel.director.book_opening_trial_scene@v1`（`prose` 字段首位输出，配合 `AgentReplyLive` 实时流式展示）。
 - **Prompt 契约**：`novel.director.book_opening_agent@v2` 必须保持纯 JSON-Schema 可序列化（可选字段统一 `.nullable().optional()`，禁止 `z.preprocess`），配置 `repairPolicy` 防止结构化修复清空 `brief` 或 `quickReplies`，并在 `promptAssetLoaderEntries.ts` 注册。
 - **可选参考拆书仿写模式（Opt-in）**：
   - 正常原创开书不绑定参考拆书；前端可以显式传 `referenceBookAnalysisId: null`。服务端清空参考元数据，纯原创 Prompt 不注入参考材料。
@@ -45,9 +47,9 @@
 ## Related Modules
 
 - 共享契约：`shared/types/director/bookOpeningAgent.ts`
-- Prompt 资产：`server/src/prompting/prompts/novel/director/bookOpeningAgent.prompt.ts`
-- 后端模块：`server/src/app/director/bookOpeningAgent/`（`brief.ts`、`reference.ts`、`launch.ts`、`service.ts`、`router.ts`、`index.ts`）
+- Prompt 资产：`server/src/prompting/prompts/novel/director/bookOpeningAgent.prompt.ts`、`server/src/prompting/prompts/novel/director/bookOpeningTrialScene.prompt.ts`
+- 后端模块：`server/src/app/director/bookOpeningAgent/`（`brief.ts`、`reference.ts`、`trial.ts`、`launch.ts`、`service.ts`、`router.ts`、`index.ts`）
 - V2 立项适配器：`server/src/app/director/newBook.ts`
-- 前端页面：`client/src/pages/directorNext/openingAgent/`（`BookOpeningAgentPage.tsx`、`BookOpeningBriefPanel.tsx`）
+- 前端页面：`client/src/pages/directorNext/openingAgent/`（`BookOpeningAgentPage.tsx`、`BookOpeningBriefPanel.tsx`、`BookOpeningTrialDialog.tsx`）
 - 入口链接：`client/src/pages/novels/autoDirector/StageIdea.tsx`、`client/src/pages/home/components/HomeNextActionPanel.tsx`
-- 单元测试：`server/tests/directorNext/bookOpeningAgent.test.js`
+- 单元测试：`server/tests/directorNext/bookOpeningAgent.test.js`、`server/tests/directorNext/bookOpeningTrialSceneSqlite.test.js`、`client/tests/bookOpeningTrialScene.test.js`

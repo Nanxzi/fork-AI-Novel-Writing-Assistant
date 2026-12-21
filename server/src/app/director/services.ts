@@ -6,14 +6,30 @@ import {worldMapLayoutEnrichmentService} from "../../services/world/worldMapLayo
 import {createDirectorNextServices, type DirectorNextServices} from "../../modules/director";
 import {LegacyRunProjection} from "../../modules/director/http";
 import {createDirectorProductionOptions} from "./productionComposition";
-import {readDirectorWorkspace,readDirectorLedgers} from "./workspace";
+import {
+  readDirectorWorkspace,
+  readDirectorWorkspaceChapter,
+  readDirectorWorkspaceChaptersBatch,
+  readDirectorWorkspaceDelta,
+  readDirectorWorkspaceStatus,
+  readDirectorLedgers,
+} from "./workspace";
+import {
+  generateDirectorBatchStageSummary,
+  readDirectorBatchStageSummary,
+  updateDirectorBatchStageSummarySettings,
+} from "./workspace/batchStageSummary";
 import {readDirectorProductionFlow} from "./workspace/productionFlow";
+import {readDirectorBookHistory} from "./workspace/bookHistory";
 import {annotateVolumeSummaries} from "./workspace/volumeEmphasis";
 import {readChapterContractPreview} from "./workspace/chapterContractPreview";
+import {readChapterChangeReport} from "./workspace/chapterChangeReport";
+import {retryChapterSyncSteps} from "./workspace/chapterSyncRetry";
 import {chapterGenerationFeed} from "../../services/novel/production/observation";
 import {assertNovelDirectorVersion, assertV2RunExecution, readRunExecutionEpoch} from "../../modules/novel/director-routing";
 import type {DirectorCommand} from "../../modules/director/application";
 import {directorCharacterCandidates} from "../../services/novel/characters/candidates";
+import {manualChapterSyncService} from "../../services/novel/chapterEditor/synchronization";
 
 let services: DirectorNextServices | null = null;
 export function getDirectorProductionServices(): DirectorNextServices {
@@ -43,16 +59,34 @@ export function getDirectorProductionServices(): DirectorNextServices {
     services.http.readNovelUsage = (novelId, query) => novelUsage.getNovelUsage(novelId, query);
     services.http.readNovelInvocation = (novelId, invocationId) => novelUsage.getInvocation(novelId, invocationId);
     services.http.readWorkspace = readDirectorWorkspace;
+    services.http.readWorkspaceStatus = readDirectorWorkspaceStatus;
+    services.http.readWorkspaceDelta = readDirectorWorkspaceDelta;
+    services.http.readWorkspaceChapter = readDirectorWorkspaceChapter;
+    services.http.readWorkspaceChaptersBatch = readDirectorWorkspaceChaptersBatch;
     services.http.readProductionFlow = readDirectorProductionFlow;
     services.http.readChapterContractPreview = readChapterContractPreview;
+    services.http.readChapterChangeReport = readChapterChangeReport;
+    services.http.retryChapterSync = retryChapterSyncSteps;
     services.http.annotateVolumeSummaries = annotateVolumeSummaries;
     services.http.readCharacterAppearances = (novelId, characterId) => characterAppearanceService.read(novelId, characterId);
     services.http.readNovelCharacterAppearances = novelId => characterAppearanceService.readNovel(novelId);
     services.http.fillInitialCharacterSchedule = (novelId,input) => initialCharacterScheduleService.fill(novelId,input);
     services.http.enrichWorldMapLayout = (novelId,input) => worldMapLayoutEnrichmentService.enrich(novelId,input as {provider:import("@ai-novel/shared/types/llm").LLMProvider;model:string});
     services.http.readCharacterCandidates = runId => directorCharacterCandidates.read(runId);
-    services.http.resolveCharacterCandidates = (runId, input) => directorCharacterCandidates.resolve(runId, input);
+    services.http.resolveCharacterCandidates = async (runId, input) => {
+      const resolved = await directorCharacterCandidates.resolve(runId, input);
+      if (["paused", "waiting_gate", "completed"].includes(resolved.controlStatus)) {
+        await manualChapterSyncService.resumeAfterCharacterReview(resolved).catch(error => {
+          console.warn("[director] failed to resume manual chapter sync after character review:", error);
+        });
+      }
+    };
     services.http.readLedgers = readDirectorLedgers;
+    services.http.readBookHistory = readDirectorBookHistory;
+    services.http.readBatchStageSummary = readDirectorBatchStageSummary;
+    services.http.updateBatchStageSummarySettings = updateDirectorBatchStageSummarySettings;
+    services.http.generateBatchStageSummary = (novelId, input) =>
+      generateDirectorBatchStageSummary(novelId, { ...input, triggerMode: "manual" });
     services.http.readCurrentRunId = async novelId => {
       const identity = await assertNovelDirectorVersion(novelId, "v2");
       const runs = await prisma.directorNextRun.findMany({

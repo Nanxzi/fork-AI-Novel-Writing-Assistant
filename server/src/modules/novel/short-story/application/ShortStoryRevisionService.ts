@@ -6,9 +6,10 @@ import { prisma } from "../../../../db/prisma";
 import { AppError } from "../../../../middleware/errorHandler";
 import { runStructuredPrompt } from "../../../../prompting/core/promptRunner";
 import {
-  shortStoryPatchRepairPrompt, shortStorySegmentWritePrompt,
+  shortStorySegmentWritePrompt,
   shortStoryLengthAssessment,
 } from "../../../../prompting/prompts/shortStory/shortStory.prompts";
+import { runShortStoryPatch } from "./shortStoryOutputBudget";
 import {
   appendSnapshot, parseJson, revisionCheckpoint, revisionVersionsMatch, type RevisionBaseline, type RevisionPreviewData,
 } from "../domain/revisionState";
@@ -32,29 +33,29 @@ export class ShortStoryRevisionService {
 
   async confirm(novelId: string, intentVersionId: string): Promise<{ taskId: string }> {
     const imported=await prisma.manuscriptProject.findUnique({where:{novelId},select:{narrativeForm:true}});
-    if(imported?.narrativeForm==="short_story")throw new AppError("导入短篇不启动生成工作流，请在原稿修订工作区明确采纳分节候选。",409);
+    if(imported?.narrativeForm==="short_story")throw new AppError("导入短篇不启动生成工作流，请在原稿修订工作区明确采纳分节候选。",409, { uiMessage: { key: "serviceErrors:importedStoriesDontStartAutomaticDraftingAcceptSectionRevisionsIn" } });
     const existing = await prisma.shortStoryRevisionJob.findUnique({ where: { intentVersionId } });
     if (existing) {
-      if (existing.novelId !== novelId) throw new AppError("修改预览不存在。", 404);
+      if (existing.novelId !== novelId) throw new AppError("修改预览不存在。", 404, { uiMessage: { key: "serviceErrors:revisionPreviewNotFound" } });
       // Repeated confirmation never resumes a cancelled or failed operation.
       return { taskId: existing.workflowTaskId };
     }
     const context = await loadRevisionContext(novelId);
-    if(context.imported||!context.task)throw new AppError("导入短篇不启动生成工作流，请在原稿修订工作区明确采纳分节候选。",409);
+    if(context.imported||!context.task)throw new AppError("导入短篇不启动生成工作流，请在原稿修订工作区明确采纳分节候选。",409, { uiMessage: { key: "serviceErrors:importedStoriesDontStartAutomaticDraftingAcceptSectionRevisionsIn" } });
     const proposed = await prisma.novelIntentVersion.findFirst({
       where: { id: intentVersionId, novelId, workflowTaskId: context.task.id, status: "proposed", source: "revision" },
     });
     const preview = parseJson<RevisionPreviewData | null>(proposed?.impactScopeJson, null);
-    if (!proposed || !preview?.baseline) throw new AppError("修改预览已失效，请重新生成。", 409);
+    if (!proposed || !preview?.baseline) throw new AppError("修改预览已失效，请重新生成。", 409, { uiMessage: { key: "serviceErrors:thisPreviewExpiredGenerateAnother" } });
     assertBaseline(context, preview.baseline);
     if (context.task.status === "running" || context.task.status === "queued") {
-      throw new AppError("请等待当前生成结束后再确认修改。", 409);
+      throw new AppError("请等待当前生成结束后再确认修改。", 409, { uiMessage: { key: "serviceErrors:waitForGenerationToFinishBeforeConfirmingEdits" } });
     }
     if (JSON.stringify(preview.baseline.checkpoint) !== JSON.stringify(revisionCheckpoint(context.task))) {
-      throw new AppError("等待确认的任务已变化，请重新查看调整方案。", 409);
+      throw new AppError("等待确认的任务已变化，请重新查看调整方案。", 409, { uiMessage: { key: "serviceErrors:thePendingTaskChangedReviewTheRevisionPlanAgain" } });
     }
     if (context.task.checkpointType === "replan_required" && preview.mode !== "replan") {
-      throw new AppError("请先查看并确认故事调整方案。", 409);
+      throw new AppError("请先查看并确认故事调整方案。", 409, { uiMessage: { key: "serviceErrors:reviewAndConfirmTheRevisionPlanFirst" } });
     }
     try {
       await prisma.$transaction(async (tx) => {
@@ -105,9 +106,9 @@ export class ShortStoryRevisionService {
         const task = await tx.novelWorkflowTask.findUniqueOrThrow({ where: { id: job.workflowTaskId } });
         if (task.shortStoryOperationId !== job.id || task.checkpointType === "replan_required") throw new RevisionConflict();
         if (task.status === "queued" || task.status === "running") return;
-        if (task.status !== "failed" && task.status !== "cancelled") throw new AppError("当前修改不需要重试。", 409);
+        if (task.status !== "failed" && task.status !== "cancelled") throw new AppError("当前修改不需要重试。", 409, { uiMessage: { key: "serviceErrors:thisRevisionDoesntNeedARetry" } });
         if (job.leaseExpiresAt && job.leaseExpiresAt > new Date()) {
-          throw new AppError("修改正在停止，请稍后继续。", 409);
+          throw new AppError("修改正在停止，请稍后继续。", 409, { uiMessage: { key: "serviceErrors:theRevisionIsStoppingContinueLater" } });
         }
         await this.checkVersions(tx, parseJson<RevisionBaseline>(job.baselineJson, null!), job.novelId);
         const updated = await tx.novelWorkflowTask.updateMany({
@@ -253,8 +254,8 @@ export class ShortStoryRevisionService {
             where: { id: task.id, shortStoryOperationId: jobId, status: "running", cancelRequestedAt: null },
             data: { progress: 0.35, currentItemLabel: "正在按意见定向修改受影响段落", heartbeatAt: new Date() },
           });
-          const repaired = await runStructuredPrompt({
-            asset: shortStoryPatchRepairPrompt,
+          const repaired = await runShortStoryPatch({
+            beforeRetry: () => this.assertRunnable(jobId, token),
             promptInput: {
               originalIdea: preview.originalIdea, understanding: interpretation.understanding, direction,
               plan: context.plan, content: context.segments.map((segment) => segment.content).join("\n\n"),
@@ -272,7 +273,7 @@ export class ShortStoryRevisionService {
               productionFoundation: context.productionFoundation, reference: context.reference,
             },
             options: { novelId: job.novelId, writingLanguage, taskId: task.id, stage: "short_story_review", itemKey: "revision_apply",
-              entrypoint: "short_story_studio", temperature: 0.5, maxTokens: 12000 },
+              entrypoint: "short_story_studio", temperature: 0.5 },
           });
           const patches = repaired.output.patches;
           if (patches.length !== affected.length || new Set(patches.map((patch) => patch.segmentOrder)).size !== affected.length
@@ -336,7 +337,7 @@ export class ShortStoryRevisionService {
       || job.workflowTask.shortStoryOperationId !== jobId || job.workflowTask.cancelRequestedAt
       || job.workflowTask.pendingManualRecovery || job.workflowTask.checkpointType === "replan_required"
       || (job.workflowTask.status !== "queued" && job.workflowTask.status !== "running")) {
-      throw new AppError("修改已停止，正文保持已保存的内容。", 409);
+      throw new AppError("修改已停止，正文保持已保存的内容。", 409, { uiMessage: { key: "serviceErrors:revisionStoppedTheSavedManuscriptIsUnchanged" } });
     }
   }
 
@@ -379,7 +380,7 @@ export class ShortStoryRevisionService {
           checkpointSummary: "已按确认的范围更新作品。", currentItemKey: "short_story_review",
           currentItemLabel: "修改已完成", lastError: null, finishedAt: new Date(), heartbeatAt: new Date() },
       });
-      if (!task.count) throw new AppError("任务状态已变化，正文保持已保存的内容。", 409);
+      if (!task.count) throw new AppError("任务状态已变化，正文保持已保存的内容。", 409, { uiMessage: { key: "serviceErrors:theTaskStatusChangedTheSavedManuscriptIsUnchanged" } });
       for (const candidate of changedCandidates) {
         const segment = originals.find((item) => item.id === candidate.segmentId)!;
         const updated = await tx.shortStorySegment.updateMany({

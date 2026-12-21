@@ -5,8 +5,10 @@ import type {
   BookOpeningBrief,
   BookOpeningSessionState,
   BookOpeningSessionSummary,
+  BookOpeningTrialPreference,
   BookOpeningTurn,
   BookOpeningTurnPayload,
+  CreateBookOpeningTrialSceneInput,
   LaunchBookOpeningInput,
   LaunchBookOpeningResult,
   SendBookOpeningMessageInput,
@@ -31,8 +33,26 @@ import {
   renderCurrentBriefText,
   renderOpeningCatalogText,
 } from "./brief";
+import type {
+  BookEndingOptionsResult,
+  SuggestBookEndingOptionsInput,
+} from "@ai-novel/shared/types/director/bookGoal";
+import {
+  buildOpeningBriefBookGoalContext,
+  resolveSuppliedEndingIdea,
+  suggestBookEndingOptionsFromContext,
+} from "../bookGoal";
 import { launchBookFromOpeningSession } from "./launch";
 import { resolveOpeningReferenceBrief } from "./reference";
+import {
+  adoptOpeningTrialScene,
+  bookOpeningTrialScopeKey,
+  clearAdoptedOpeningTrialScene,
+  deleteOpeningTrialScene,
+  discardAllOpeningTrialScenes,
+  listOpeningTrialScenes,
+  startOpeningTrialScene,
+} from "./trial";
 
 const SCOPE_PREFIX = '["director-book-opening",';
 
@@ -119,7 +139,10 @@ export class BookOpeningAgentService {
 
   async getSession(sessionId: string): Promise<BookOpeningSessionState> {
     const scopeKey = bookOpeningScopeKey(sessionId);
-    const rows = await this.store.history(scopeKey);
+    const [rows, trialState] = await Promise.all([
+      this.store.history(scopeKey),
+      listOpeningTrialScenes(this.db, sessionId),
+    ]);
     const turns: BookOpeningTurn[] = rows.map(row => ({
       id: row.id,
       requestText: row.requestText,
@@ -151,6 +174,8 @@ export class BookOpeningAgentService {
       missingNotes: latestPayload?.missingNotes ?? [],
       launchedNovelId,
       launchedTitle,
+      trialScenes: trialState.trialScenes,
+      adoptedTrialPreference: trialState.adoptedTrialPreference,
     };
   }
 
@@ -160,7 +185,7 @@ export class BookOpeningAgentService {
     const provider = (input.provider ?? selection?.provider) as LLMProvider | undefined;
     const model = input.model ?? selection?.model;
     if (!provider || !model) {
-      throw new AppError("请先在模型设置中选择可用模型，再开始对话开书。", 400);
+      throw new AppError("请先在模型设置中选择可用模型，再开始对话开书。", 400, { uiMessage: { key: "serviceErrors:chooseAnAvailableModelInSettingsBeforeStartingABook" } });
     }
 
     const existingRows = await this.store.history(scopeKey);
@@ -168,7 +193,7 @@ export class BookOpeningAgentService {
     for (let i = existingRows.length - 1; i >= 0; i -= 1) {
       const payload = parseOpeningTurnPayload(existingRows[i].resultPayloadJson);
       if (payload?.launchedNovelId) {
-        throw new AppError("该开书方案已完成立项，请直接进入导演台或新建一场开书对话。", 409);
+        throw new AppError("该开书方案已完成立项，请直接进入导演台或新建一场开书对话。", 409, { uiMessage: { key: "serviceErrors:thisProposalAlreadyBecameABookOpenTheDirectorWorkspace" } });
       }
       if (!previousBrief && payload?.brief) {
         previousBrief = payload.brief;
@@ -303,13 +328,130 @@ export class BookOpeningAgentService {
       where: { scopeKey: bookOpeningScopeKey(sessionId), id: turnId },
       select: { status: true },
     });
-    if (!turn) throw new AppError("找不到这条开书对话记录。", 404);
+    if (!turn) throw new AppError("找不到这条开书对话记录。", 404, { uiMessage: { key: "serviceErrors:bookPlanningConversationNotFound" } });
     return z.enum(["running", "completed", "failed", "interrupted"]).parse(turn.status);
   }
 
   async interruptTurn(sessionId: string, turnId: string): Promise<void> {
     await this.store.stop(bookOpeningScopeKey(sessionId), turnId, "interrupted", "本轮开书构思已停止。");
     agentReplyLive.end(turnId);
+  }
+
+  private async readSessionBriefForTrial(sessionId: string): Promise<{
+    brief: BookOpeningBrief;
+    launchedNovelId: string | null;
+  }> {
+    const rows = await this.store.history(bookOpeningScopeKey(sessionId));
+    let latestBrief: BookOpeningBrief | null = null;
+    let launchedNovelId: string | null = null;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const payload = parseOpeningTurnPayload(rows[i].resultPayloadJson);
+      if (!payload) continue;
+      if (!latestBrief) latestBrief = payload.brief;
+      if (!launchedNovelId && payload.launchedNovelId) {
+        launchedNovelId = payload.launchedNovelId;
+      }
+    }
+    if (launchedNovelId) {
+      throw new AppError("该开书方案已完成立项，请在导演台或新开书会话中继续创作。", 409, { uiMessage: { key: "serviceErrors:thisProposalIsAlreadyAProjectContinueInTheDirector" } });
+    }
+    if (!latestBrief) {
+      throw new AppError("请先和 AI 聊出书名与故事核心，再试写关键场景。", 400, { uiMessage: { key: "serviceErrors:developATitleAndPremiseWithAiBeforeDraftingA" } });
+    }
+    return { brief: latestBrief, launchedNovelId };
+  }
+
+  async createTrialScene(
+    sessionId: string,
+    input: CreateBookOpeningTrialSceneInput,
+  ): Promise<{ trialId: string }> {
+    const { brief } = await this.readSessionBriefForTrial(sessionId);
+    return startOpeningTrialScene({
+      db: this.db,
+      store: this.store,
+      sessionId,
+      brief,
+      input,
+    });
+  }
+
+  async trialTurnStatus(
+    sessionId: string,
+    trialId: string,
+  ): Promise<"running" | "completed" | "failed" | "interrupted"> {
+    const turn = await this.db.agentConversationTurn.findFirst({
+      where: { scopeKey: bookOpeningTrialScopeKey(sessionId), id: trialId },
+      select: { status: true },
+    });
+    if (!turn) throw new AppError("找不到这条试写记录。", 404, { uiMessage: { key: "serviceErrors:sampleSceneNotFound" } });
+    return z.enum(["running", "completed", "failed", "interrupted"]).parse(turn.status);
+  }
+
+  async interruptTrialScene(sessionId: string, trialId: string): Promise<void> {
+    await this.store.stop(bookOpeningTrialScopeKey(sessionId), trialId, "interrupted", "本次试写已停止。");
+    agentReplyLive.end(trialId);
+  }
+
+  async adoptTrialScene(
+    sessionId: string,
+    trialId: string,
+  ): Promise<{ adoptedTrialPreference: BookOpeningTrialPreference }> {
+    await this.readSessionBriefForTrial(sessionId);
+    const adoptedTrialPreference = await adoptOpeningTrialScene(this.db, sessionId, trialId);
+    return { adoptedTrialPreference };
+  }
+
+  async clearAdoptedTrialScene(sessionId: string): Promise<void> {
+    await this.readSessionBriefForTrial(sessionId);
+    await clearAdoptedOpeningTrialScene(this.db, sessionId);
+  }
+
+  async deleteTrialScene(sessionId: string, trialId: string): Promise<void> {
+    await deleteOpeningTrialScene(this.db, sessionId, trialId);
+  }
+
+  async discardAllTrialScenes(sessionId: string): Promise<void> {
+    await discardAllOpeningTrialScenes(this.db, sessionId);
+  }
+
+  async suggestEndingOptions(
+    sessionId: string,
+    input: SuggestBookEndingOptionsInput,
+  ): Promise<BookEndingOptionsResult> {
+    const scopeKey = bookOpeningScopeKey(sessionId);
+    const rows = await this.store.history(scopeKey);
+    let latestBrief: BookOpeningBrief | null = null;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i].status !== "completed") continue;
+      const payload = parseOpeningTurnPayload(rows[i].resultPayloadJson);
+      if (payload?.brief) {
+        latestBrief = payload.brief;
+        break;
+      }
+    }
+    if (!latestBrief || (!latestBrief.workingTitle.trim() && !latestBrief.logline.trim())) {
+      throw new AppError("还没有形成开书方案，请先和 AI 聊一轮故事核心，再来推荐结局方向。", 400, {
+        uiMessage: { key: "errors:bookOpeningEndingNeedsBrief" },
+      });
+    }
+    if (latestBrief.narrativeForm === "short_story") {
+      throw new AppError("短篇故事请直接在短篇创作页控制结尾，无需使用长篇全书目标推荐。", 400, {
+        uiMessage: { key: "errors:bookOpeningEndingShortStory" },
+      });
+    }
+
+    const writingLanguage: WritingLanguage = input.writingLanguage ?? latestBrief.writingLanguage ?? "zh-CN";
+    const bookContextText = buildOpeningBriefBookGoalContext(latestBrief, {
+      estimatedChapterCount: input.estimatedChapterCount,
+      writingLanguage,
+    });
+    return suggestBookEndingOptionsFromContext({
+      bookContextText,
+      currentEndingIdea: resolveSuppliedEndingIdea(input.currentEndingIdea, latestBrief.endingDirection),
+      writingLanguage,
+      provider: input.provider,
+      model: input.model,
+    });
   }
 
   async launch(sessionId: string, input: LaunchBookOpeningInput): Promise<LaunchBookOpeningResult> {
@@ -327,7 +469,7 @@ export class BookOpeningAgentService {
       }
     }
     if (!latestCompletedRow || !latestPayload) {
-      throw new AppError("还没有生成可开书的方案，请先和 AI 聊一轮你的故事想法。", 400);
+      throw new AppError("还没有生成可开书的方案，请先和 AI 聊一轮你的故事想法。", 400, { uiMessage: { key: "serviceErrors:discussYourIdeaWithAiToGetAProposalYou" } });
     }
 
     const conversationSummary = rows

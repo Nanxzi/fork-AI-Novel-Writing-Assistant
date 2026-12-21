@@ -1,12 +1,15 @@
 import type { Prisma } from "@prisma/client";
+import { parseBookGoalJson } from "@ai-novel/shared/types/director/bookGoal";
 import { proseParagraphs } from "@ai-novel/shared/types/director/proseReview/discussion";
 import { chapterInspection } from "@ai-novel/shared/types/director/finalReview/contract";
 import { readChapterQualityDebtDetails } from "@ai-novel/shared/types/chapterQualityLoop";
+import { normalizeWritingLanguage } from "@ai-novel/shared/types/novel";
 import { AppError } from "../../../middleware/errorHandler";
 import { exportVersion } from "../../../modules/export";
 import { artifactContentHash, type RunContract } from "../../../modules/director";
 import { assertNovelDirectorVersion, readRunExecutionEpoch } from "../../../modules/novel/director-routing";
 import { projectBookCompletion, readBookCompletionActivity } from "../../../services/novel/production/completion";
+import { summarizeBookGoalForStructuredInput } from "../../../prompting/prompts/novel/bookGoalContext";
 import {
   finalInspectionPrompt,
   type InspectionInput,
@@ -47,7 +50,14 @@ async function header(db: Db, novelId: string) {
       title: true,
       description: true,
       estimatedChapterCount: true,
+      writingLanguage: true,
+      bookGoalJson: true,
       bookContract: { select: { readingPromise: true } },
+      characters: {
+        select: { name: true },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: 40,
+      },
       _count: { select: { chapters: true } },
     },
   });
@@ -59,7 +69,7 @@ async function header(db: Db, novelId: string) {
   const current = run && readRunExecutionEpoch(run.contractJson) === epoch ? run : null;
   // Match the completion banner, including books delivered before V2 began recording runs.
   if (!book.estimatedChapterCount || readBookCompletionActivity(current?.control?.status))
-    throw new AppError("请先完成导演台中的写作与阶段确认，再开始全书检查。", 409);
+    throw new AppError("请先完成导演台中的写作与阶段确认，再开始全书检查。", 409, { uiMessage: { key: "serviceErrors:finishDraftingAndConfirmingStagesInTheDirectorWorkspaceBefore" } });
   const target = Math.max(book.estimatedChapterCount, book._count.chapters);
   // Sample the whole arc without rereading every saved summary for every chapter.
   const count = Math.min(target, 24);
@@ -78,6 +88,8 @@ async function header(db: Db, novelId: string) {
   const milestones = summaries.map((row) => `第 ${row.chapter.order} 章 · ${row.summary.slice(0, 200)}`);
   const opening = ends.find((row) => row.order === 1)?.content?.slice(0, 900) ?? null;
   const ending = ends.find((row) => row.order === target)?.content?.slice(-900) ?? null;
+  const bookGoalRaw = parseBookGoalJson(book.bookGoalJson);
+  const bookGoal = summarizeBookGoalForStructuredInput(bookGoalRaw);
   return {
     novelId,
     epoch,
@@ -86,8 +98,12 @@ async function header(db: Db, novelId: string) {
     milestones,
     title: book.title,
     description: book.description,
+    writingLanguage: normalizeWritingLanguage(book.writingLanguage),
     target,
     promise: book.bookContract?.readingPromise ?? null,
+    bookGoalRaw,
+    bookGoal,
+    characterNames: [...new Set(book.characters.map((item) => item.name.trim()).filter(Boolean))],
     contract: current ? (JSON.parse(current.contractJson) as RunContract) : null,
   };
 }
@@ -112,6 +128,8 @@ function inspectable(book: Header, row: Chapter, previous?: string | null, next?
       opening: book.opening,
       ending: book.ending,
       milestones: book.milestones,
+      ...(book.characterNames.length > 0 ? { characterNames: book.characterNames } : {}),
+      ...(book.bookGoal ? { bookGoal: book.bookGoal } : {}),
     },
     chapter: {
       order: row.order,
@@ -132,7 +150,7 @@ function inspectable(book: Header, row: Chapter, previous?: string | null, next?
 export async function readFinalChapter(db: Db, novelId: string, id: string, sourceHash: string) {
   const book = await header(db, novelId);
   const row = await db.chapter.findFirst({ where: { id, novelId }, select: chapterSelect });
-  if (!row) throw new AppError("找不到本书的这一章。", 404);
+  if (!row) throw new AppError("找不到本书的这一章。", 404, { uiMessage: { key: "serviceErrors:thisChapterWasntFoundInTheBook" } });
   const neighbors = await db.chapter.findMany({
     where: { novelId, order: { in: [row.order - 1, row.order + 1] } },
     select: { order: true, content: true },
@@ -140,7 +158,7 @@ export async function readFinalChapter(db: Db, novelId: string, id: string, sour
   const at = (order: number) => neighbors.find((other) => other.order === order)?.content;
   const data = inspectable(book, row, at(row.order - 1), at(row.order + 1));
   if (!row.content?.trim() || data.sourceHash !== sourceHash)
-    throw new AppError("本章或相邻章节有更新，请重新打开完稿检查。", 409);
+    throw new AppError("本章或相邻章节有更新，请重新打开完稿检查。", 409, { uiMessage: { key: "serviceErrors:thisChapterOrANeighboringChapterChangedReopenTheManuscript" } });
   return { book, row, ...data };
 }
 export async function readFinalManuscript(db: Db, novelId: string) {
@@ -148,7 +166,7 @@ export async function readFinalManuscript(db: Db, novelId: string) {
   const rows = await db.chapter.findMany({ where: { novelId }, orderBy: { order: "asc" }, select: chapterSelect });
   const completion = projectBookCompletion({ target: book.target, chapters: rows, activity: null });
   if (completion?.status !== "completed" || rows.some((row, i) => row.order !== i + 1))
-    throw new AppError("全书章节尚未写完，请回到导演台完成写作。", 409);
+    throw new AppError("全书章节尚未写完，请回到导演台完成写作。", 409, { uiMessage: { key: "serviceErrors:finishTheRemainingChaptersInTheDirectorWorkspaceFirst" } });
   const chapters = rows.map((row, i) => {
     const { sourceHash, findings } = inspectable(book, row, rows[i - 1]?.content, rows[i + 1]?.content);
     return { id: row.id, order: row.order, title: row.title, content: row.content!, sourceHash, findings };

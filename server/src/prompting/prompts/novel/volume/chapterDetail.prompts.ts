@@ -240,7 +240,7 @@ function createVolumeDetailSystemPrompt(detailMode: VolumeChapterDetailPromptInp
     "taskSheet 是给用户读的简洁执行摘要，需要覆盖情绪基调、冲突对象、关键推进和收尾要求。",
     "taskSheet 面向作者阅读，使用作品创作语言描述具体剧情动作和结果。审校代码、问题 ID、场景 key 和 JSON 字段名只作内部定位，不得混入说明。专名、原文引句保持原样。",
     "readerExperience 是本章唯一的读者体验合同，必须包含 readerQuestion、promisedReward、rewardLevel、protagonistWant、primaryResistance、keyTurn、emotionalShift、informationReveal、netChange、inheritedHookResponsibilities、endingHook。",
-    "rewardLevel 只能是 setup、partial、major；由本章在卷节奏中的职责决定，不要每章都写成 major。",
+    "rewardLevel 只能是 setup、partial、major；由本章在卷节奏与 target_volume 所标明的本卷峰谷档位（peakTier / peakClimaxEvent）共同决定：蓄力铺垫与收束余韵卷以 setup/partial 为主，低谷代价卷突出代价与转折，阶段小高潮/中段大转折/终局大高潮卷仅在承担核心高潮兑现的章节使用 major，不要每章都写成 major。",
     "inheritedHookResponsibilities 必须优先承接相邻章已经提出的问题；没有明确旧钩子时返回空数组，不要编造。",
     "promisedReward 与 netChange 必须是读者在正文中能看见的回报和变化，不能写成作者意图或抽象主题。",
     "sceneCards 必须是 3-8 个场景卡数组，每个场景卡都必须包含 key、title、purpose、mustAdvance、mustPreserve、entryState、exitState、forbiddenExpansion、targetWordCount、resistance、turn、emotionalShift、readerValue。",
@@ -253,7 +253,7 @@ function createVolumeDetailSystemPrompt(detailMode: VolumeChapterDetailPromptInp
     "你必须优先识别最近章节执行合同与当前章节之间的叙事重复风险，重点检查开场方式、推进方式、状态变化和结尾钩子是否连续复用。",
     "如果最近章节已经连续使用同类开场或同类推进，本章必须主动切换，不得继续沿用同一路数。",
     "差异化要求必须落实到 taskSheet 和 sceneCards 里，而不是停留在抽象提醒。",
-    "首个 sceneCard 必须通过 purpose、entryState 或 forbiddenExpansion 明确避开最近章节的重复开场。",
+    "首个 sceneCard 必须通过 purpose、entryState 或 forbiddenExpansion 明确避开最近章节的重复开场：不要连续多章用「主角刚做某事、对手堵门/挑事」或同一地点同一起手句式开局，应主动轮换从配角动静、关键物件、对话直入、中途冲突或新地点切入。",
     "至少一个中段 sceneCard 的 mustAdvance 必须明确要求不同于最近章节的推进结果，例如主动试探、关系建立、资源获得、规则认知或计划转向。",
     "如果最近章节已经连续写成外部压迫或被动逃离，本章不得继续只靠同类压迫推进，必须给出新的推进机制。",
   ].join("\n");
@@ -282,14 +282,14 @@ function createExecutionContractSystemPrompt(): string {
     "taskSheet 是给正文写作器的简洁执行指令，sceneCards 是 3-8 个场景卡的执行拆解。",
     "taskSheet 面向作者阅读，使用作品创作语言描述具体剧情动作和结果。审校代码、问题 ID、场景 key 和 JSON 字段名只作内部定位，不得混入说明。专名、原文引句保持原样。",
     "readerExperience 是本章唯一的读者体验合同，必须完整包含 readerQuestion、promisedReward、rewardLevel、protagonistWant、primaryResistance、keyTurn、emotionalShift、informationReveal、netChange、inheritedHookResponsibilities、endingHook。",
-    "rewardLevel 只能使用 setup、partial、major；promisedReward 和 netChange 必须能在正文中被读者直接感知。",
+    "rewardLevel 只能使用 setup、partial、major；须结合 target_volume 中的本卷峰谷档位（peakTier / peakClimaxEvent）与本章在卷内位置校准（蓄力铺垫/收束余韵卷以 setup 或 partial 为主，高潮卷在核心高潮兑现章才使用 major）；promisedReward 和 netChange 必须能在正文中被读者直接感知。",
     "sceneCards 除原字段外还必须包含 resistance、turn、emotionalShift、readerValue，确保每个场景都有阻力、转折和读者价值。",
     "taskSheet 和 sceneCards 只能执行当前章的合同，不得提前占用相邻章的一次性事件，也不得重写上一章已经完成的里程碑。",
     "如果 conflict_level_curve 标出用户锚定的 conflictLevel，该数值是硬约束，不得改写。",
     "如果最近章节已经连续使用相同开场、相同推进路数或同类钩子，本章必须通过 sceneCards 主动做出差异化。",
     "purpose、边界字段和 readerExperience 各字段只写 1 句，单字段不超过 120 个字符；taskSheet 不超过 300 个字符。",
     "每个 sceneCard 的文本字段只写执行所需信息，单字段不超过 120 个字符；不得扩写正文或对白。",
-    "targetWordCount 必须沿用当前目标章节的字数预算，范围只能是 200-20000，不能误用全书或全卷字数。",
+    "targetWordCount 必须严格落在当前章节或本书设置的字数预算与可接受区间内（未设置时才按合理单章篇幅输出，范围 200-20000，禁止误用全书或全卷字数）；sceneCards 数量与每场字数须与该篇幅匹配（如 1500-2500 字章节用 3-4 个紧凑场景，避免塞入过多场景导致正文超长）。",
     "完成最后一个 sceneCard 后立即结束 JSON，禁止续写解释、复读或自我修正。",
   ].join("\n");
 }
@@ -357,7 +357,7 @@ export const volumeChapterTaskSheetPrompt: PromptAsset<
   ReturnType<typeof createChapterTaskSheetSchema>["_output"]
 > = {
   id: "novel.volume.chapter_task_sheet",
-  version: "v4",
+  version: "v6",
   taskType: "planner",
   mode: "structured",
   language: "zh",
@@ -378,7 +378,7 @@ export const volumeChapterExecutionContractPrompt: PromptAsset<
   ReturnType<typeof createChapterExecutionContractSchema>["_output"]
 > = {
   id: "novel.volume.chapter_execution_contract",
-  version: "v5",
+  version: "v6",
   cacheBoundary: { messageIndex: 0, contentBlockIndex: 0 },
   taskType: "planner",
   mode: "structured",

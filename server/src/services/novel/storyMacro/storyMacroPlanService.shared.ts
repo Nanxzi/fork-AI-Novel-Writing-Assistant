@@ -1,3 +1,5 @@
+import type { BookGoal } from "@ai-novel/shared/types/director/bookGoal";
+import type { WritingLanguage } from "@ai-novel/shared/types/novel";
 import type { StoryMacroField, StoryMacroFieldValue, StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
 import type { NovelStoryMode } from "@ai-novel/shared/types/storyMode";
 import { buildBookFramingSummary } from "../bookFraming";
@@ -25,6 +27,8 @@ export interface StoryMacroNovelContext {
   pacePreference: string | null;
   emotionIntensity: string | null;
   estimatedChapterCount: number | null;
+  writingLanguage?: WritingLanguage;
+  bookGoal?: BookGoal | null;
   genre: { name: string } | null;
   primaryStoryMode: NovelStoryMode | null;
   secondaryStoryMode: NovelStoryMode | null;
@@ -56,6 +60,8 @@ export function toEditablePlan(plan: StoryMacroPlan | null | undefined): StoryMa
     expansion: normalizeExpansion(plan?.expansion ?? EMPTY_EXPANSION),
     decomposition: normalizeDecomposition(plan?.decomposition ?? EMPTY_DECOMPOSITION),
     constraints: normalizeConstraints(plan?.constraints ?? []),
+    mechanics: plan?.constraintEngine?.mechanics ?? null,
+    roadmap: plan?.constraintEngine?.roadmap ?? null,
   };
 }
 

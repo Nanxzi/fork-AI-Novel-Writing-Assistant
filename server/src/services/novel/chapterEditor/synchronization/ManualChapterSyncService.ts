@@ -9,7 +9,7 @@ import { chapterArtifactBackgroundSyncService } from "../../runtime/ChapterArtif
 import { buildChapterArtifactContentHash } from "../../runtime/artifactSync/ChapterArtifactContentVersion";
 import { CHAPTER_ARTIFACT_BOUNDARY_TYPE, hasCurrentChapterArtifactSyncBoundary } from "../../runtime/artifactSync/ChapterArtifactSyncBoundary";
 import { ChapterArtifactSyncBoundaryError, type ChapterArtifactSyncResult } from "../../runtime/artifactSync/ChapterArtifactSyncResult";
-import { MANUAL_CHAPTER_SYNC_TYPE, queueManualChapterSync, readManualChapterSync, type ManualChapterSyncPayload } from "./ManualChapterSyncStore";
+import { MANUAL_CHAPTER_SYNC_TYPE, queueManualChapterSync, readManualChapterSync, resumeManualChapterSyncAfterCharacterReview, type ManualChapterSyncPayload } from "./ManualChapterSyncStore";
 import { isCurrentSyncMarker, readActiveManuscriptChapters } from "../../../../modules/novel/manuscript/application/ManuscriptIsolation";
 
 const RUNNING_STALE_MS = 15 * 60 * 1000;
@@ -99,12 +99,41 @@ export class ManualChapterSyncService {
       } catch (error) {
         result = { ...empty, status: "failed", reason: error instanceof Error ? error.message : String(error) };
       } finally { clearInterval(heartbeat); }
+      const finalStatus = result.status === "completed" || result.status === "degraded" ? "succeeded" : "failed";
+      const settledAt = new Date();
       const settled = await prisma.chapterArtifactSyncCheckpoint.updateMany({ where: { ...identity, status: "running" }, data: {
-        status: result.status === "completed" || result.status === "degraded" ? "succeeded" : "failed",
-        metadataJson: JSON.stringify({ ...payload, result }), updatedAt: new Date(),
+        status: finalStatus,
+        metadataJson: JSON.stringify({ ...payload, result }), updatedAt: settledAt,
       } });
+      if (settled.count && finalStatus === "succeeded") {
+        await prisma.chapterArtifactSyncCheckpoint.updateMany({
+          where: {
+            novelId: payload.novelId,
+            chapterId: payload.chapterId,
+            contentHash: payload.contentHash,
+            artifactType: { notIn: [MANUAL_CHAPTER_SYNC_TYPE, "timeline_finalization"] },
+            status: "failed",
+            updatedAt: { lte: settledAt },
+          },
+          data: { status: "superseded" },
+        }).catch(() => {});
+      }
       return settled.count ? result : { ...empty, status: "completed", reason: "旧修订已被新正文替代。" };
     } finally { await release(); }
+  }
+
+  async resumeAfterCharacterReview(input: {
+    novelId: string;
+    chapterId: string;
+    contentHash: string;
+    reviewId: string;
+  }): Promise<ChapterArtifactSyncResult | null> {
+    const resumed = await resumeManualChapterSyncAfterCharacterReview(input);
+    if (!resumed) return null;
+    if (!resumed.hasCachedExtraction) {
+      return { status: "pending", contentHash: input.contentHash, completedArtifacts: [] };
+    }
+    return this.run(resumed.payload);
   }
 
   /** Called only by a write/continue command or its worker, never by a read projection. */

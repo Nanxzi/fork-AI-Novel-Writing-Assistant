@@ -8,6 +8,10 @@ import {
   characterMindSnapshotPrompt,
 } from "../../../prompting/prompts/novel/characterMind.prompts";
 import type { CharacterMindDelta, CharacterMindSnapshotItem } from "../../../prompting/prompts/novel/characterMind.promptSchemas";
+import {
+  filterVerifiedMindEvidence,
+  mergeVerifiedVoiceEvidence,
+} from "../characterDialogue/voiceContext";
 import type {Prisma} from "@prisma/client";
 
 type MindGenerationOptions = {
@@ -62,7 +66,7 @@ function serialize(row: {
   novelId: string;
   characterId: string;
   sourceChapterId: string | null;
-  sourceChapter?: { order: number; title: string } | null;
+  sourceChapter?: { order: number; title: string; content?: string | null; humanEditedAt?: Date | null } | null;
   sourceType: string;
   currentInterpretation: string;
   privateIntent: string | null;
@@ -94,7 +98,16 @@ function serialize(row: {
     decisionTrigger: row.decisionTrigger,
     beliefs: parseStringArray(row.beliefsJson),
     misbeliefs: parseStringArray(row.misbeliefsJson),
-    evidence: parseStringArray(row.evidenceJson),
+    evidence: filterVerifiedMindEvidence(
+      parseStringArray(row.evidenceJson),
+      row.sourceChapter !== undefined
+        ? {
+            sourceChapterContent: row.sourceChapter?.content ?? null,
+            sourceChapterHumanEditedAt: row.sourceChapter?.humanEditedAt ?? null,
+            snapshotUpdatedAt: row.updatedAt,
+          }
+        : undefined,
+    ),
     confidence: row.confidence,
     isCurrent: row.isCurrent,
     createdAt: row.createdAt.toISOString(),
@@ -112,7 +125,7 @@ export class CharacterMindService {
     const row = await prisma.characterMindSnapshot.findFirst({
       where: { novelId, characterId, isCurrent: true },
       orderBy: { updatedAt: "desc" },
-      include: { sourceChapter: { select: { order: true, title: true } } },
+      include: { sourceChapter: { select: { order: true, title: true, content: true, humanEditedAt: true } } },
     });
     return row ? serialize(row) : null;
   }
@@ -280,7 +293,13 @@ export class CharacterMindService {
             decisionTrigger: toOptional(item.snapshot.decisionTrigger),
             beliefsJson: JSON.stringify(item.snapshot.beliefs ?? []),
             misbeliefsJson: JSON.stringify(item.snapshot.misbeliefs ?? []),
-            evidenceJson: JSON.stringify(item.snapshot.evidence),
+            evidenceJson: JSON.stringify(
+              mergeVerifiedVoiceEvidence(
+                item.snapshot.evidence,
+                "spokenQuotes" in item.snapshot ? item.snapshot.spokenQuotes : undefined,
+                item.expectedChapterContent,
+              ),
+            ),
             confidence: item.snapshot.confidence,
             isCurrent: true,
           },

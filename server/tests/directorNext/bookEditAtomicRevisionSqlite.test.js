@@ -88,6 +88,306 @@ test("stale book contract rolls back a mixed selection and a successful retry pe
   assert.deepEqual((await executeBookEditOperations(request)).skippedIds, ["character", "contract"]);
 });
 
+test("world edits accept SQLite CURRENT_TIMESTAMP rows, preserve other changes and reject stale proposals", async () => {
+  const novelId = "world-atomic";
+  const worldId = "world-local";
+  await prisma.novel.create({ data: { id: novelId, title: "渡口", directorVersion: "v2" } });
+  const original = JSON.stringify({ profile: { summary: "一座渡口", identity: "小镇" } });
+  await prisma.$executeRaw`
+    INSERT INTO "NovelWorld" ("id", "novelId", "title", "structuredDataJson", "createdAt", "updatedAt")
+    VALUES (${worldId}, ${novelId}, '渡口', ${original}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+  `;
+  const world = { targetType: "world", worldId, worldName: "渡口", reason: "扩大故事范围" };
+  const summary = { ...world, id: "summary", label: "总览", field: "summary", before: "一座渡口", after: "沿江三城" };
+  const request = await seedOperations(novelId, [
+    summary, { ...world, id: "identity", label: "定位", field: "identity", before: "小镇", after: "沿江商路" },
+  ]);
+  const stale = await seedOperations(novelId, [{ ...summary, after: "另一座渡口" }], [], "-stale");
+  const readWorld = () => prisma.novelWorld.findUniqueOrThrow({ where: { novelId } });
+  assert.deepEqual((await executeBookEditOperations(request)).appliedIds, ["summary", "identity"]);
+  assert.deepEqual((await executeBookEditOperations(request)).skippedIds, ["summary", "identity"]);
+  await assert.rejects(executeBookEditOperations(stale), error => error.statusCode === 409);
+  assert.equal((await readReceipt(stale.turnId)).status, "proposed");
+
+  const add = await seedOperations(novelId, [{
+    id: "force", targetType: "world_force", worldId, worldName: "渡口", action: "add",
+    name: "船行", summary: "负责沿江货运", reason: "补充水运势力",
+  }], [], "-force");
+  assert.deepEqual((await executeBookEditOperations(add)).appliedIds, ["force"]);
+  const saved = JSON.parse((await readWorld()).structuredDataJson);
+  assert.equal(saved.profile.summary, "沿江三城");
+  assert.equal(saved.profile.identity, "沿江商路");
+  assert.equal(saved.forces.filter(item => item.name === "船行").length, 1);
+});
+
+test("world scope edits atomically invalidate stale opening world slice and snapshot exposes cross-stage roadmap", async () => {
+  const {
+    loadBookEditSnapshot,
+    renderBookEditSnapshotText,
+  } = require("../../dist/app/director/bookEditAgent/snapshot.js");
+  const novelId = "world-cross-stage";
+  const worldId = "novel_world_world-cross-stage";
+  const staleSlice = JSON.stringify({
+    storyId: novelId,
+    worldId,
+    storyScopeBoundary: "故事应控制在宗门山门之内",
+    metadata: { sliceScope: "opening" },
+  });
+  await prisma.novel.create({
+    data: {
+      id: novelId,
+      title: "杂役不想飞升",
+      directorVersion: "v2",
+      storyWorldSliceJson: staleSlice,
+    },
+  });
+  await prisma.storyMacroPlan.create({
+    data: {
+      novelId,
+      storyInput: "测试",
+      decompositionJson: JSON.stringify({ ending_flavor: "守住初心仍嘴硬只想种田" }),
+      constraintEngineJson: JSON.stringify({
+        constraints: [],
+        engine: {
+          mechanics: {
+            mode: "custom",
+            domain: "修仙境界与灵田手艺",
+            ruleSummary: "修为有炼气筑基；种田手艺无等级只论代价。",
+          },
+          roadmap: {
+            stageScopeMode: "expanding",
+            bookBounds: "青云宗为起点，后续展开坊市与外宗。",
+            openingScope: "青云宗外门灵田",
+            futurePossibilities: ["山门外坊市"],
+            changeAxes: ["势力格局"],
+            stages: [],
+          },
+        },
+      }),
+    },
+  });
+  await prisma.novelWorld.create({
+    data: {
+      id: worldId,
+      novelId,
+      title: "青云宗灵田",
+      structuredDataJson: JSON.stringify({
+        profile: { summary: "青云宗一家独大", identity: "低阶宗门" },
+      }),
+      storySliceJson: staleSlice,
+      storySliceDigest: "stale-digest",
+    },
+  });
+
+  const snapshot = await loadBookEditSnapshot(novelId, prisma);
+  const snapshotText = renderBookEditSnapshotText(snapshot);
+  assert.match(snapshotText, /当前世界切片生效范围（?.*opening.*）?：故事应控制在宗门山门之内|当前世界切片生效范围 \(opening\)：故事应控制在宗门山门之内/);
+  assert.match(snapshotText, /修仙境界与灵田手艺/);
+  assert.match(snapshotText, /青云宗为起点，后续展开坊市与外宗/);
+
+  const request = await seedOperations(novelId, [{
+    id: "expand-summary",
+    targetType: "world",
+    worldId,
+    worldName: "青云宗灵田",
+    field: "summary",
+    label: "世界总览",
+    before: "青云宗一家独大",
+    after: "青云宗只是起步第一站，山门之外仍有外宗、坊市与魔道格局。",
+    reason: "放宽全书舞台",
+  }]);
+  const applied = await executeBookEditOperations(request);
+  assert.deepEqual(applied.appliedIds, ["expand-summary"]);
+
+  const updatedWorld = await prisma.novelWorld.findUniqueOrThrow({ where: { novelId } });
+  const updatedNovel = await prisma.novel.findUniqueOrThrow({ where: { id: novelId } });
+  assert.equal(updatedWorld.storySliceJson, null);
+  assert.equal(updatedWorld.storySliceDigest, null);
+  assert.equal(updatedNovel.storyWorldSliceJson, null);
+});
+
+test("forking a shared library world in book edit clears stale Novel.storyWorldSliceJson and snapshot boundary", async () => {
+  const { loadBookEditSnapshot } = require("../../dist/app/director/bookEditAgent/snapshot");
+  const novelId = "world-library-fork-invalidation";
+  const libraryWorldId = "lib-world-shared-1";
+  const staleSlice = JSON.stringify({
+    storyId: novelId,
+    worldId: libraryWorldId,
+    coreWorldFrame: "旧共享世界观开篇切片",
+    appliedRules: [],
+    activeForces: [],
+    activeLocations: [],
+    activeElements: [],
+    conflictCandidates: [],
+    pressureSources: [],
+    mysterySources: [],
+    suggestedStoryAxes: [],
+    recommendedEntryPoints: [],
+    forbiddenCombinations: [],
+    storyScopeBoundary: "旧边界：全书不得离开山门",
+    metadata: {
+      schemaVersion: 1,
+      builtAt: "2026-12-13T10:00:00.000Z",
+      sourceWorldUpdatedAt: "2026-12-13T10:00:00.000Z",
+      storyInputDigest: "old-digest",
+      builtFromStructuredData: true,
+      builderMode: "story_macro",
+      sliceScope: "opening",
+    },
+  });
+
+  await prisma.world.create({
+    data: {
+      id: libraryWorldId,
+      name: "共享仙侠世界",
+      worldType: "修仙",
+      description: "共享世界描述",
+      structureJson: JSON.stringify({
+        profile: { summary: "宗门偏安一隅", identity: "修仙界" },
+      }),
+    },
+  });
+  await prisma.novel.create({
+    data: {
+      id: novelId,
+      title: "跨界种田",
+      directorVersion: "v2",
+      worldId: libraryWorldId,
+      storyWorldSliceJson: staleSlice,
+    },
+  });
+
+  const beforeSnapshot = await loadBookEditSnapshot(novelId, prisma);
+  assert.equal(beforeSnapshot.crossStageContext?.worldSliceBoundary, "旧边界：全书不得离开山门");
+
+  const request = await seedOperations(novelId, [{
+    id: "fork-expand-summary",
+    targetType: "world",
+    worldId: libraryWorldId,
+    worldName: "共享仙侠世界",
+    field: "summary",
+    label: "世界总览",
+    before: "宗门偏安一隅",
+    after: "宗门只是外域起点，九州大陆与海外仙岛并立。",
+    reason: "扩展全书舞台格局",
+  }]);
+  const applied = await executeBookEditOperations(request);
+  assert.deepEqual(applied.appliedIds, ["fork-expand-summary"]);
+
+  const forkedWorld = await prisma.novelWorld.findUniqueOrThrow({ where: { novelId } });
+  const updatedNovel = await prisma.novel.findUniqueOrThrow({ where: { id: novelId } });
+  assert.equal(forkedWorld.sourceType, "library_copy");
+  assert.equal(forkedWorld.storySliceJson, null);
+  assert.equal(updatedNovel.storyWorldSliceJson, null);
+
+  const afterSnapshot = await loadBookEditSnapshot(novelId, prisma);
+  assert.equal(afterSnapshot.crossStageContext?.worldSliceBoundary, null);
+});
+
+test("generateFromNovelTheme produces a non-stale opening slice and hydrates legacy opening slices without marking stale", async (t) => {
+  const { NovelWorldInstanceService } = require("../../dist/services/novel/worldContext/NovelWorldInstanceService.js");
+  const { NovelWorldSliceService } = require("../../dist/services/novel/storyWorldSlice/NovelWorldSliceService.js");
+  const novelThemeWorldGeneration = require("../../dist/services/novel/worldContext/novelThemeWorldGeneration.js");
+
+  const novelId = "world-generate-non-stale";
+  await prisma.novel.create({
+    data: {
+      id: novelId,
+      title: "杂役种田记",
+      description: "  主角从青云宗杂役起步，逐步走向更大世界。  ",
+      directorVersion: "v2",
+    },
+  });
+  await prisma.storyMacroPlan.create({
+    data: {
+      novelId,
+      storyInput: "  主角从青云宗杂役起步，逐步走向更大世界。  ",
+    },
+  });
+
+  t.mock.method(novelThemeWorldGeneration, "runNovelThemeWorldGeneration", async () => ({
+    output: {
+      title: "青云外门与九州界",
+      coverSummary: "青云宗为起步舞台，外域尚待展开。",
+      worldType: "修仙",
+      structuredData: {
+        profile: {
+          summary: "青云宗外门为起点，山门外仍有广阔宗门格局。",
+          identity: "修仙界",
+          tone: "轻松克制",
+          themes: ["种田", "成长"],
+          coreConflict: "杂役在宗门规矩与外域变局中自保升级",
+        },
+        rules: {
+          summary: "灵气与贡献度决定宗门资源分配。",
+          axioms: [{
+            id: "rule-spirit",
+            name: "灵田产出守恒",
+            summary: "灵植生长受灵气与人力制约。",
+            cost: "透支地力会导致灵田枯竭。",
+            boundary: "前期仅覆盖青云宗外门灵田。",
+            enforcement: "外门执事定期核查收成。",
+          }],
+          taboo: ["不得私毁灵脉"],
+          sharedConsequences: ["欠缴灵谷会被罚去苦役"],
+        },
+        factions: [],
+        forces: [{
+          id: "force-qingyun",
+          name: "青云宗外门执事堂",
+          type: "sect",
+          summary: "管理外门灵田与杂役调派。",
+          baseOfPower: "宗门贡献体系",
+          currentObjective: "稳住灵谷上缴份额",
+          pressure: "按季考核灵田收成",
+          leader: "周执事",
+          narrativeRole: "开篇主要规矩压力源",
+        }],
+        locations: [{
+          id: "loc-field",
+          name: "青云宗外门灵田",
+          terrain: "valley",
+          summary: "主角开篇驻守的杂役田地。",
+          narrativeFunction: "承载开篇种田与摩擦冲突",
+          risk: "灵气波动易引发减产",
+          entryConstraint: "需外门杂役腰牌",
+          exitCost: "擅离会扣减贡献",
+          controllingForceIds: ["force-qingyun"],
+        }],
+        relations: { forceRelations: [], locationControls: [] },
+      },
+    },
+    meta: {
+      invocation: { promptId: "world.theme.generate", promptVersion: "v1" },
+      provider: "openai",
+      model: "fixture",
+    },
+  }));
+
+  const worldService = new NovelWorldInstanceService();
+  const sliceService = new NovelWorldSliceService();
+  await worldService.generateFromNovelTheme({ novelId, openingOnly: true });
+
+  const view = await sliceService.getWorldSliceView(novelId);
+  assert.equal(view.hasWorld, true);
+  assert.equal(view.worldId, `novel_world_${novelId}`);
+  assert.equal(view.isStale, false);
+  assert.equal(view.slice?.worldId, `novel_world_${novelId}`);
+  assert.equal(view.slice?.metadata.sliceScope, "opening");
+
+  // Simulate a legacy slice stored before sliceScope was introduced: read-side infers opening without becoming stale.
+  const legacySlice = structuredClone(view.slice);
+  delete legacySlice.metadata.sliceScope;
+  await prisma.$executeRaw`
+    UPDATE "NovelWorld"
+    SET "storySliceJson" = ${JSON.stringify(legacySlice)}
+    WHERE "novelId" = ${novelId}
+  `;
+  const legacyView = await sliceService.getWorldSliceView(novelId);
+  assert.equal(legacyView.isStale, false);
+  assert.equal(legacyView.slice?.metadata.sliceScope, "opening");
+});
+
 test("a queued material edit applies once and saves both receipts", async () => {
   const novelId = "atomic-queue";
   await prisma.novel.create({ data: { id: novelId, title: "渡口", directorVersion: "v2" } });
@@ -344,4 +644,151 @@ test("a chapter-plan preview cannot apply after new prose or a different revised
   await assert.rejects(executeBookEditOperations(afterDraft), error => error.statusCode === 409);
   assert.equal((await prisma.volumeChapterPlan.findUniqueOrThrow({ where: { id: "prose-plan" } })).summary, "等信");
   assert.equal((await prisma.chapter.findUniqueOrThrow({ where: { id: chapterId } })).content, "又保存了一次正文修订");
+});
+
+test("same-turn character_create and character_relation persist castRole, gender, and real relations atomically", async () => {
+  const { loadBookEditSnapshot, resolveRawOutputToBookEditPlan } = require("../../dist/app/director/bookEditAgent/snapshot");
+  const { bookEditAgentOutputSchema } = require("../../dist/prompting/prompts/novel/director/bookEditAgent.prompt");
+  const novelId = "char-create-relations-atomic";
+  const leadId = "lead-character-1";
+  await prisma.novel.create({ data: { id: novelId, title: "四合院风波", directorVersion: "v2" } });
+  await prisma.character.create({
+    data: { id: leadId, novelId, name: "何雨柱", role: "主角", castRole: "protagonist", gender: "male" },
+  });
+
+  const snapshot = await loadBookEditSnapshot(novelId, prisma);
+  const raw = bookEditAgentOutputSchema.parse({
+    replyText: "已新增两大人物并补齐关系连线。",
+    planSummary: "新增一大爷与贾张氏并建立关系",
+    operations: [
+      {
+        targetType: "character_create",
+        clientOpKey: "new_yi",
+        name: "一大爷",
+        role: "院里管事大爷",
+        castRole: "pressure_source",
+        gender: "male",
+        relationToProtagonist: "用人情和规矩拿捏主角",
+        storyFunction: "道德施压源",
+        reason: "新增关键施压角色",
+      },
+      {
+        targetType: "character_create",
+        clientOpKey: "new_jia",
+        name: "贾张氏",
+        role: "邻里泼辣老太",
+        castRole: "foil",
+        gender: "female",
+        relationToProtagonist: "经常找茬占便宜",
+        storyFunction: "日常冲突源",
+        reason: "新增邻里摩擦角色",
+      },
+      {
+        targetType: "character_relation",
+        action: "add",
+        sourceCharacterId: leadId,
+        targetCharacterId: "new_yi",
+        surfaceRelation: "邻里长辈与小辈",
+        hiddenTension: "养老算计与暗中防备",
+        dynamicLabel: "表面礼敬暗里提防",
+        reason: "建立主角与一大爷的关系线",
+      },
+      {
+        targetType: "character_relation",
+        action: "add",
+        sourceCharacterId: "new_yi",
+        targetCharacterId: "new_jia",
+        surfaceRelation: "同院照应",
+        hiddenTension: "互相借势维系院内权威",
+        dynamicLabel: "利益同盟",
+        reason: "建立两位新角色之间的关系线",
+      },
+    ],
+    writtenChapterImpacts: [],
+    suggestedActions: [],
+  });
+
+  const plan = resolveRawOutputToBookEditPlan(raw, snapshot, "turn-char-rel-atomic");
+  assert.ok(plan);
+  assert.equal(plan.operations.length, 4);
+  const [opYi, opJia, opRelLeadYi, opRelYiJia] = plan.operations;
+
+  const seeded = await seedOperations(novelId, plan.operations, [], "-char-rel");
+
+  // 1) Trying to apply a relation without its prerequisite character_create is rejected cleanly with 409 (no raw FK crash)
+  await assert.rejects(
+    executeBookEditOperations({ ...seeded, operationIds: [opRelLeadYi.id] }),
+    error => error.statusCode === 409,
+  );
+  await assert.rejects(
+    executeBookEditOperations({ ...seeded, operationIds: [opRelLeadYi.id], allowMissingDependencies: true }),
+    error => error.statusCode === 409 && error.details?.uiMessage?.key === "serviceErrors:createCharacterBeforeApplyingRelation",
+  );
+
+  // 2) Apply first character + existing↔new relation in one transaction
+  const firstApply = await executeBookEditOperations({
+    ...seeded,
+    operationIds: [opYi.id, opRelLeadYi.id],
+  });
+  assert.deepEqual(firstApply.appliedIds, [opYi.id, opRelLeadYi.id]);
+
+  const savedYi = await prisma.character.findFirstOrThrow({ where: { novelId, name: "一大爷" } });
+  assert.equal(savedYi.castRole, "pressure_source");
+  assert.equal(savedYi.gender, "male");
+  assert.equal(savedYi.relationToProtagonist, "用人情和规矩拿捏主角");
+
+  const leadYiRel = await prisma.characterRelation.findFirstOrThrow({
+    where: { novelId, sourceCharacterId: leadId, targetCharacterId: savedYi.id },
+  });
+  assert.equal(leadYiRel.surfaceRelation, "邻里长辈与小辈");
+
+  // 3) Partial apply second character + new↔new relation (first character already created in DB)
+  const secondApply = await executeBookEditOperations({
+    ...seeded,
+    operationIds: [opJia.id, opRelYiJia.id],
+  });
+  assert.deepEqual(secondApply.appliedIds, [opJia.id, opRelYiJia.id]);
+
+  const savedJia = await prisma.character.findFirstOrThrow({ where: { novelId, name: "贾张氏" } });
+  assert.equal(savedJia.castRole, "foil");
+  assert.equal(savedJia.gender, "female");
+
+  const yiJiaRel = await prisma.characterRelation.findFirstOrThrow({
+    where: { novelId, sourceCharacterId: savedYi.id, targetCharacterId: savedJia.id },
+  });
+  assert.equal(yiJiaRel.dynamicLabel, "利益同盟");
+
+  // 4) Existing unclassified character can have castRole and gender updated via character op
+  const unclassified = await prisma.character.create({
+    data: { id: "unclassified-char", novelId, name: "刘海中", role: "二大爷" },
+  });
+  const fixPlan = await seedOperations(novelId, [
+    {
+      id: "fix-role",
+      targetType: "character",
+      characterId: unclassified.id,
+      characterName: "刘海中",
+      field: "castRole",
+      label: "角色分类",
+      before: "",
+      after: "pressure_source",
+      reason: "补全角色分类",
+    },
+    {
+      id: "fix-gender",
+      targetType: "character",
+      characterId: unclassified.id,
+      characterName: "刘海中",
+      field: "gender",
+      label: "性别",
+      before: "unknown",
+      after: "male",
+      reason: "补全性别",
+    },
+  ], [], "-fix-existing");
+  const fixed = await executeBookEditOperations(fixPlan);
+  assert.deepEqual(fixed.appliedIds, ["fix-role", "fix-gender"]);
+  const updatedLiu = await prisma.character.findUniqueOrThrow({ where: { id: unclassified.id } });
+  assert.equal(updatedLiu.castRole, "pressure_source");
+  assert.equal(updatedLiu.gender, "male");
 });

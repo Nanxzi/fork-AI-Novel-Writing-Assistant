@@ -1,7 +1,11 @@
 import type { PrismaClient } from "@prisma/client";
 import { formatModelError } from "@ai-novel/shared/errors";
 import type { WritingLanguage } from "@ai-novel/shared/types/novel";
-import { DIRECTOR_MIN_TARGET_CHAPTER_COUNT } from "@ai-novel/shared/types/novelDirector";
+import {
+  DIRECTOR_MAX_TARGET_CHAPTER_COUNT,
+  DIRECTOR_MIN_TARGET_CHAPTER_COUNT,
+} from "@ai-novel/shared/types/novelDirector";
+import { clampBookDefaultChapterLength } from "@ai-novel/shared/types/chapterLengthControl";
 import {
   BOOK_OPENING_FIELD_LIMITS,
   bookOpeningBriefSchema,
@@ -98,12 +102,19 @@ export function renderCurrentBriefText(
     brief.coreConflict ? `${isEn ? "Core Conflict" : "核心冲突"}: ${brief.coreConflict}` : null,
     brief.protagonistPath ? `${isEn ? "Protagonist Arc" : "主角成长线"}: ${brief.protagonistPath}` : null,
     brief.hookStrategy ? `${isEn ? "Opening Hook" : "开篇钩子"}: ${brief.hookStrategy}` : null,
+    brief.mechanicsSummary ? `${isEn ? "Operating Mechanics" : "适用运行机制"}: ${brief.mechanicsSummary}` : null,
+    brief.aiAssumptions.length > 0
+      ? `${isEn ? "Tentative AI Assumptions (not locked by author)" : "AI 暂定假设（非作者硬锁定）"}: ${brief.aiAssumptions.join("；")}`
+      : null,
     brief.progressionLoop ? `${isEn ? "Progression Loop" : "推进循环"}: ${brief.progressionLoop}` : null,
     brief.first30ChapterPromise ? `${isEn ? "First 30 Chapters Promise" : "前 30 章承诺"}: ${brief.first30ChapterPromise}` : null,
     brief.endingDirection ? `${isEn ? "Ending Direction" : "结局方向"}: ${brief.endingDirection}` : null,
     brief.targetAudience ? `${isEn ? "Target Audience" : "目标读者"}: ${brief.targetAudience}` : null,
     brief.toneKeywords.length > 0 ? `${isEn ? "Tone Keywords" : "气质标签"}: ${brief.toneKeywords.join("、")}` : null,
     brief.narrativeForm !== "short_story" ? `${isEn ? "Estimated Chapters" : "预计章节数"}: ${brief.estimatedChapterCount}` : null,
+    brief.narrativeForm !== "short_story" && typeof brief.defaultChapterLength === "number"
+      ? `${isEn ? "Default Chapter Length" : "每章目标字数"}: ${brief.defaultChapterLength}`
+      : null,
     brief.genreName ? `${isEn ? "Genre" : "题材"}: ${brief.genreName}${brief.genreId ? ` (${brief.genreId})` : ""}` : null,
     brief.primaryStoryModeName
       ? `${isEn ? "Story Mode" : "推进模式"}: ${brief.primaryStoryModeName}${brief.primaryStoryModeId ? ` (${brief.primaryStoryModeId})` : ""}`
@@ -283,8 +294,13 @@ export function mergeBookOpeningBrief(
   const narrativeForm = patch.narrativeForm ?? base.narrativeForm ?? "long_novel";
   const estimatedChapterCount = narrativeForm === "short_story" ? null
     : typeof rawChapters === "number" && Number.isFinite(rawChapters)
-      ? Math.max(DIRECTOR_MIN_TARGET_CHAPTER_COUNT, Math.min(500, Math.round(rawChapters)))
+      ? Math.max(DIRECTOR_MIN_TARGET_CHAPTER_COUNT, Math.min(DIRECTOR_MAX_TARGET_CHAPTER_COUNT, Math.round(rawChapters)))
       : base.estimatedChapterCount ?? 80;
+  const rawChapterLength = patch.defaultChapterLength;
+  const defaultChapterLength = narrativeForm === "short_story" ? null
+    : typeof rawChapterLength === "number" && Number.isFinite(rawChapterLength)
+      ? clampBookDefaultChapterLength(rawChapterLength)
+      : base.defaultChapterLength ?? null;
 
   const rawRefId = referenceBinding === null
     ? null
@@ -311,6 +327,7 @@ export function mergeBookOpeningBrief(
     targetAudience: pickStr(patch.targetAudience, base.targetAudience, BOOK_OPENING_FIELD_LIMITS.targetAudience, true),
     toneKeywords,
     estimatedChapterCount,
+    defaultChapterLength,
     writingLanguage,
     genreId,
     genreName,
@@ -335,6 +352,21 @@ export function mergeBookOpeningBrief(
         BOOK_OPENING_FIELD_LIMITS.referenceCarryoverSummary,
         true,
       ),
+    mechanicsSummary: pickStr(patch.mechanicsSummary, base.mechanicsSummary, BOOK_OPENING_FIELD_LIMITS.mechanicsSummary, true),
+    aiAssumptions: (() => {
+      const nextAssumptions = uniqueCleanList(
+        patch.aiAssumptions,
+        BOOK_OPENING_FIELD_LIMITS.aiAssumptionsMax,
+        BOOK_OPENING_FIELD_LIMITS.aiAssumptionItem,
+      );
+      return nextAssumptions.length > 0
+        ? nextAssumptions
+        : uniqueCleanList(
+          base.aiAssumptions,
+          BOOK_OPENING_FIELD_LIMITS.aiAssumptionsMax,
+          BOOK_OPENING_FIELD_LIMITS.aiAssumptionItem,
+        );
+    })(),
   });
 }
 
@@ -375,6 +407,7 @@ const BRIEF_FIELD_LABELS: Record<string, { zh: string; en: string }> = {
   targetAudience: { zh: "目标读者", en: "Target audience" },
   toneKeywords: { zh: "气质标签", en: "Tone keywords" },
   estimatedChapterCount: { zh: "预计章节数", en: "Estimated chapters" },
+  defaultChapterLength: { zh: "每章目标字数", en: "Default chapter length" },
   genreName: { zh: "题材名称", en: "Genre name" },
   primaryStoryModeName: { zh: "推进模式名称", en: "Story mode name" },
   referenceBookTitle: { zh: "参考作品名称", en: "Reference book title" },

@@ -221,6 +221,28 @@ V2 的整卷拆章步骤将同一通知写入本次 Run 的 `chapter_list_progre
 - 提示词口径必须与校验数字一致：「X的Y / X中的Y / 在X中Y」最多约三成（10 章最多 3 个）、任一单一骨架不超过一半、相邻同骨架最多连续 3 章。不要在提示词里混用两套数字。
 - 不要把边际带宽放宽到半数及以上：占比过半意味着整批标题的句法多样性已经塌陷，必须重写而不是记账。
 
+### 章节标题润色（可选槽位与手动精修）
+
+`novel.volume.chapter_title_repair` 仍保持只读并专责兜底修补 `severe` 句式失衡；针对作者希望自定义章节标题风格、或在拆章后进一步打磨平淡章名的诉求（Issue #409），系统独立新增可编辑槽位资产 `novel.volume.chapter_title_polish@v1`：
+
+- **可编辑槽位**：在提示词工作台开放 `chapterTitle.polishStyle`（标题风格与吸睛要求）与 `chapterTitle.avoidPatterns`（避坑与禁用套路），支持全局或单书覆盖，中英文自动切换默认规则。
+- **AI 自主判断**：由模型按每章既定摘要输出 `needsPolish`，已有张力与区分度的章名原样保留，仅润色平淡或重复章名；严禁在服务层用硬编码关键词表覆盖模型决定。
+- **默认关闭与非阻断**：`polishChapterTitles` 在对话开书与 V2 导演台启动项均默认关闭（不额外增加默认模型调用）；开启后同时覆盖整卷拆章与 JIT 章节路线窗口，仅润色本次新生成的未写章名，若润色调用失败则记录警告并回退原章名，绝不阻断自动导演。
+- **手动触发保护边界**：卷规划工作台提供「润色未写章名 / 润色本段未写章名」手动入口（`POST /api/novels/:id/volumes/:volumeId/polish-chapter-titles`），执行以下并发与一致性契约：
+  - LLM 润色调用前记录基线 `activeVersionId` 及目标章节的 `title` / `summary`，仅对未写正文的章节发起模型请求。
+  - 模型返回后进入单次卷工作区事务重读最新激活版本与 `Chapter` 行：若激活版本已切换（`version_switched`），整批放弃落盘并原样保留新激活版本；逐章校验若目标章在等待期间已写入正文（`drafted_concurrently`）、标题已改动（`modified_concurrently`）或摘要已改动（`summary_modified_concurrently`），跳过该章并记入 `skippedOrders`，不覆盖其他章节的并发编辑。
+  - 仅在有实际生效补丁时，于同一事务内同步更新卷工作区与未写正文的 `Chapter.title`（任一步失败整事务回滚，避免大纲与正文标题分裂）；前端结合 `polishedCount` 与 `skippedOrders` 区分全部完成、部分跳过、全部跳过和无需改动，并在存在跳过时刷新工作区状态。
+
+### 统一写入守卫与版本快照恢复预览（Issue #415 阶段 1）
+
+为防止异步 AI 生成、规划重生成、局部重写、AI 改书、后台账本补全和版本恢复静默覆盖作者修改，系统建立统一写入守卫领域契约（`shared/types/writeGuard.ts`、`server/src/services/novel/writeGuard/`）：
+
+- **统一守卫评估**：`evaluateWriteGuard` 按目标类型、目标 ID、字段、来源版本（激活规划版本 ID、内容哈希或更新时间）、预期基准值、人工锁定与正文保护状态统一返回 `apply | skip | conflict | pending_confirm` 与标准跳过原因，并由 `summarizeWriteGuardOutcomes` 汇总为 `WriteGuardSummary`。跳过项不计入成功数，并附带前后差异及 `canRegenerate` 标记。
+- **规划重生成并发合并**：`generateVolumes` 落盘前通过 `volumeRegenerationGuard.ts` 在事务内重读最新激活版本、已写正文及大纲保留字段；激活版本切换时整批阻止跨版本覆盖，同版本内等待期间的作者无关修改完整保留，冲突字段自动跳过并在来源页提供重新生成入口。
+- **局部重写与 AI 改书、后台补全**：局部重写预览携带 `sourceVersion`（含 `contentHash`、`updatedAt`、`manualLocked`），保存端支持 `expectedContentHash` 校验；AI 改书与后台账本补全复用统一守卫汇总并在冲突错误 details 中返回 `writeGuardSummary`。
+- **版本快照 v2 与只读恢复预览**：`NovelSnapshot` 兼容扩展 `meta`（来源、范围摘要、关联激活规划版本、独立大纲修订 ID、世界切片摘要）；恢复前通过只读接口 `GET /api/novels/:id/snapshots/:snapshotId/restore-preview` 展示受影响章节、人工锁定项、关联卷规划、大纲绑定、世界切片及受影响角色声线原句；执行恢复时默认跳过未变动项与人工锁定章节，并先自动创建 `before-restore-...` 备份。
+- **来源页汇总边界**：已应用、已跳过和待确认明细只在创作来源页（分卷章节列表、AI 改书面板、版本历史）汇总并触发重新生成；运行记录（任务中心）继续保持只读状态与来源跳转，不承载写操作。
+
 ### Auto-Director Readiness Projection
 
 自动导演使用两个投影语义，不把它们混成一个旧的 `chapterListReady` 判断：
@@ -242,6 +264,16 @@ V2 的整卷拆章步骤将同一通知写入本次 Run 的 `chapter_list_progre
 
 UI 和导演事实摘要可以展示 `affectedBeats`、`staleBeatCount`、`lockedBeatCount`、`defaultImpactAction` 和 `advancedImpactActions`，但这些都是投影 / 决策摘要，不需要数据库迁移。只有结构级角色或全局卖点变化明显影响整卷战略时，才提示高级动作，例如重跑节奏板或卷战略。
 
+### V2 卷内计划张力的受控编辑
+
+导演 V2 的分卷页和节奏段页可以调整本卷计划冲突强度。这次保存只更新 `VolumeChapterPlan.conflictLevel` 与 `conflictLevelSource`，并同步当前激活 `VolumePlanVersion` 里的同一字段，让 V2 工作台和旧版节奏拆章看到同一条曲线。信息揭示、章纲、场景卡和已保存正文都不在这次保存里改写。不新增数据库字段。
+
+- 已写正文的章节沿用 V2 工作台的正文判断：有非空正文即锁定，只含空白不算已写。请求里只要包含这类修改，整次保存拒绝，不部分写入。
+- 手动改点记为 `conflictLevelSource = "user"`。把单章、当前节奏段或整卷交还 AI 时，必须携带当前已保存的 `conflictLevel` 且 `conflictLevelSource = "ai"`，才允许从 `user` 回到 `ai`。同一轮里先拖动再交还，按已保存强度交还；还没保存的拖动会撤销。空来源不能清掉已有的手动固定点。缺值保持 `null`，不能补成 0。
+- 保存成功后返回本次改过的未写章纲，以及从最早变更章开始、尚未写正文且场景卡里已有读者体验合同的章节。界面只提示作者复核，不自动重写章纲或正文。
+- 后续拆章和重规划继续走 `volumeRegenerationGuard.ts` 的 `manualLock`。AI 用另一个数值重写时必须保留作者锚点。
+- 接口是 `PUT /api/director-next/novels/:novelId/volumes/:volumeId/tension-curve`。保存会推进分卷、章节计划和激活版本的更新时间，使 V2 工作台的规划版本号变化。
+
 ## Downstream Gap
 
 卷规划的价值最终要进入章节执行。当前已存在 `VolumeWindowContext.keyMilestoneGuards` 字段，但卷规划服务尚未完整填充它。这个缺口会导致章节生成仍可能提前兑现后续里程碑或重复卷级高潮。
@@ -257,6 +289,7 @@ UI 和导演事实摘要可以展示 `affectedBeats`、`staleBeatCount`、`locke
 - `server/src/services/novel/volume/volumeWorkspaceDocument.ts`：工作区 readiness。
 - `server/src/services/novel/director/recovery/novelDirectorStructuredOutlineRecovery.ts`：自动导演 structured outline 恢复点、partial beat-ready 投影。
 - `server/src/services/novel/volume/volumePlanChangeDetection.ts`：卷级变更和后续 beat 影响范围投影。
+- `server/src/app/director/volumeTensionCurve/`：V2 卷内计划张力的受控保存、已写正文拦截和复核提示。
 - `server/src/services/novel/dynamics/CharacterDynamicsMutationService.ts`：角色动态变更后的后续未写 beat 影响记录。
 - `server/src/prompting/prompts/novel/volume/strategy.prompts.ts`：卷战略 PromptAsset。
 - `server/src/prompting/prompts/novel/volume/skeleton.prompts.ts`：卷骨架 PromptAsset。

@@ -52,12 +52,25 @@ export interface ChapterEditorShellProps {
   workspaceStatus: "loading" | "ready" | "error";
   onBack?: () => void;
   backLabel?: string;
+  /** When true, the host handles busy/unsaved leave confirmation instead of calling window.confirm. */
+  externalLeaveGuard?: boolean;
   onChapterSaved?: () => Promise<void>;
   initialImpact?: {
     key: string;
     paragraph: number;
     before: string;
     instruction: string;
+    source?: "book_edit" | "character_impact";
+    reason?: string;
+    queueRemaining?: number;
+  } | null;
+  initialRevisionFocus?: {
+    key: string;
+    title: string;
+    detail?: string;
+    instruction: string;
+    quote?: string | null;
+    paragraph?: number | null;
   } | null;
   onImpactApplied?: () => void | Promise<void>;
   onEditingStateChange?: (state: { isDirty: boolean; isBusy: boolean; hasCandidate: boolean }) => void;

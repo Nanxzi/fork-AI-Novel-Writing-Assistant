@@ -1,5 +1,5 @@
 import UiText from "@/components/i18n/LocalizedText";
-import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
+import { i18n as uiI18n, type UiFeedback, useTranslation as useUiTranslation } from "@/i18n";
 import { useEffect, useState } from "react";
 import { BellRing } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -18,18 +18,18 @@ import { AUTO_DIRECTOR_MOBILE_CLASSES } from "@/mobile/autoDirector";
 function formatPermission(permission: BrowserNotificationPermissionState): string {
   switch (permission) {
     case "granted":
-      return "已允许";
+      return uiI18n.t("permissionYes", { ns: "interaction" });
     case "denied":
-      return "已阻止";
+      return uiI18n.t("permissionNo", { ns: "interaction" });
     case "default":
-      return "待授权";
+      return uiI18n.t("permissionAsk", { ns: "interaction" });
     case "unsupported":
-      return "不支持";
+      return uiI18n.t("permissionUnsupported", { ns: "interaction" });
   }
 }
 
 export function AutoDirectorBrowserNotificationSettingsCard(props: {
-  onActionResult: (message: string) => void;
+  onActionResult: (message: UiFeedback) => void;
 }) {
   useUiTranslation("settingsPages");
   const { onActionResult } = props;
@@ -56,7 +56,7 @@ export function AutoDirectorBrowserNotificationSettingsCard(props: {
     if (nextPermission === "unsupported") {
       setAutoDirectorPauseNotificationEnabled(false);
       refreshState();
-      onActionResult("当前浏览器不支持桌面提醒。");
+      onActionResult({ key: "settingsPages:browserNotificationsUnsupported" });
       return;
     }
     if (nextPermission === "default") {
@@ -65,19 +65,19 @@ export function AutoDirectorBrowserNotificationSettingsCard(props: {
     if (nextPermission !== "granted") {
       setAutoDirectorPauseNotificationEnabled(false);
       refreshState();
-      onActionResult("浏览器未允许通知，自动导演暂停时不会发送桌面提醒。");
+      onActionResult({ key: "settingsPages:browserNotificationsDenied" });
       return;
     }
     setAutoDirectorPauseNotificationEnabled(true);
     refreshState();
-    onActionResult("自动导演暂停提醒已开启。");
+    onActionResult({ key: "settingsPages:aiDirectorPauseNotificationsEnabled" });
   };
 
   const handleToggle = (checked: boolean) => {
     if (!checked) {
       setAutoDirectorPauseNotificationEnabled(false);
       refreshState();
-      onActionResult("自动导演暂停提醒已关闭。");
+      onActionResult({ key: "settingsPages:aiDirectorPauseNotificationsDisabled" });
       return;
     }
     void handleEnable();

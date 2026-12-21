@@ -1,5 +1,10 @@
+import { parseBookGoalJson, type BookGoal } from "@ai-novel/shared/types/director/bookGoal";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
+import { normalizeWritingLanguage, type WritingLanguage } from "@ai-novel/shared/types/novel";
 import type {
+  BookMechanicsDecision,
+  BookRoadmap,
+  StoryConstraintEngine,
   StoryDecomposition,
   StoryExpansion,
   StoryMacroField,
@@ -10,6 +15,7 @@ import type {
   StoryMacroState,
 } from "@ai-novel/shared/types/storyMacro";
 import { prisma } from "../../../db/prisma";
+import { AppError } from "../../../middleware/errorHandler";
 import { runStructuredPrompt } from "../../../prompting/core/promptRunner";
 import {
   storyMacroDecompositionPrompt,
@@ -30,6 +36,8 @@ import {
   hasMeaningfulExpansion,
   isDecompositionComplete,
   mergeLockedFields,
+  normalizeBookMechanics,
+  normalizeBookRoadmap,
   normalizeConstraints,
   normalizeDecomposition,
   normalizeExpansion,
@@ -56,6 +64,35 @@ interface LLMOptions {
   workflowTaskId?: string;
 }
 
+function reconcileStateForConstraintEngine(
+  previousState: StoryMacroState,
+  previousEngine: StoryConstraintEngine | null | undefined,
+  nextEngine: StoryConstraintEngine | null | undefined,
+): StoryMacroState {
+  const prevPhase = Math.max(0, Math.floor(previousState.currentPhase ?? 0));
+  const prevStages = previousEngine?.roadmap?.stages ?? [];
+  const nextStages = nextEngine?.roadmap?.stages ?? [];
+  let nextPhase = prevPhase;
+  if (prevStages.length > 0 && nextStages.length > 0) {
+    const currentStageId = prevStages[prevPhase]?.stageId;
+    if (currentStageId) {
+      const mappedIndex = nextStages.findIndex((stage) => stage.stageId === currentStageId);
+      nextPhase = mappedIndex >= 0 ? mappedIndex : Math.min(prevPhase, nextStages.length - 1);
+    } else {
+      nextPhase = Math.min(prevPhase, nextStages.length - 1);
+    }
+  } else {
+    const nextPhaseCount = nextEngine?.phase_model.length ?? 0;
+    if (nextPhaseCount > 0) {
+      nextPhase = Math.min(prevPhase, nextPhaseCount - 1);
+    }
+  }
+  return {
+    ...previousState,
+    currentPhase: Math.max(0, nextPhase),
+  };
+}
+
 export class StoryMacroPlanService {
   private readonly worldContextGateway = new WorldContextGateway();
 
@@ -75,6 +112,8 @@ export class StoryMacroPlanService {
         pacePreference: true,
         emotionIntensity: true,
         estimatedChapterCount: true,
+        writingLanguage: true,
+        bookGoalJson: true,
         genre: {
           select: {
             name: true,
@@ -109,8 +148,11 @@ export class StoryMacroPlanService {
     if (!novel) {
       throw new Error("小说不存在。");
     }
+    const { bookGoalJson, writingLanguage, ...novelFields } = novel;
     return {
-      ...novel,
+      ...novelFields,
+      writingLanguage: normalizeWritingLanguage(writingLanguage),
+      bookGoal: parseBookGoalJson(bookGoalJson),
       primaryStoryMode: novel.primaryStoryMode ? normalizeStoryModeOutput(novel.primaryStoryMode) : null,
       secondaryStoryMode: novel.secondaryStoryMode ? normalizeStoryModeOutput(novel.secondaryStoryMode) : null,
     };
@@ -184,6 +226,7 @@ export class StoryMacroPlanService {
     storyInput: string,
     projectContext: string,
     options: LLMOptions,
+    bookGoalContext?: { bookGoal?: BookGoal | null; writingLanguage?: WritingLanguage },
   ): Promise<{ plan: StoryMacroEditablePlan; issues: StoryMacroIssue[] }> {
     const parsed = await runStructuredPrompt({
       asset: storyMacroDecompositionPrompt,
@@ -194,6 +237,8 @@ export class StoryMacroPlanService {
       contextBlocks: buildStoryMacroDecompositionContextBlocks({
         storyInput,
         projectContext,
+        bookGoal: bookGoalContext?.bookGoal,
+        writingLanguage: bookGoalContext?.writingLanguage,
       }),
       options: {
         novelId,
@@ -211,6 +256,8 @@ export class StoryMacroPlanService {
         expansion: normalizeExpansion(parsed.output.expansion),
         decomposition: normalizeDecomposition(parsed.output.decomposition),
         constraints: normalizeConstraints(parsed.output.constraints),
+        mechanics: normalizeBookMechanics(parsed.output.mechanics),
+        roadmap: normalizeBookRoadmap(parsed.output.roadmap),
       },
       issues: normalizeIssues(parsed.output.issues),
     };
@@ -224,6 +271,8 @@ export class StoryMacroPlanService {
     lockedFields: StoryMacroLocks,
     options: LLMOptions,
     projectContext: string,
+    bookGoal?: BookGoal | null,
+    writingLanguage?: WritingLanguage,
   ): Promise<StoryMacroFieldValue> {
     const parsed = await runStructuredPrompt({
       asset: storyMacroFieldRegenerationPrompt,
@@ -246,6 +295,8 @@ export class StoryMacroPlanService {
         lockedFields: Object.entries(lockedFields)
           .filter(([, locked]) => locked)
           .map(([key]) => key),
+        bookGoal,
+        writingLanguage,
       }),
       options: {
         novelId,
@@ -298,12 +349,18 @@ export class StoryMacroPlanService {
       normalizedInput,
       projectContext,
       options,
+      { bookGoal: novel.bookGoal, writingLanguage: novel.writingLanguage },
     );
     const locks = previousPlan?.lockedFields ?? {};
     const merged = mergeLockedFields(generated.plan, previousPlan ? toEditablePlan(previousPlan) : null, locks);
     const constraintEngine = isDecompositionComplete(merged.decomposition)
       ? buildStoryConstraintEngine(merged)
-      : null;
+      : (previousPlan?.constraintEngine ?? null);
+    const nextState = reconcileStateForConstraintEngine(
+      previousPlan?.state ?? EMPTY_STATE,
+      previousPlan?.constraintEngine,
+      constraintEngine,
+    );
     return this.savePlan(novelId, {
       storyInput: normalizedInput,
       expansion: merged.expansion,
@@ -312,7 +369,7 @@ export class StoryMacroPlanService {
       issues: generated.issues,
       lockedFields: locks,
       constraintEngine,
-      state: previousPlan?.state ?? EMPTY_STATE,
+      state: nextState,
     });
   }
 
@@ -335,11 +392,18 @@ export class StoryMacroPlanService {
       plan.lockedFields,
       options,
       formatProjectContext(novel, worldContext),
+      novel.bookGoal,
+      novel.writingLanguage,
     );
     const nextPlan = setEditablePlanFieldValue(editablePlan, field, nextFieldValue);
     const constraintEngine = isDecompositionComplete(nextPlan.decomposition)
       ? buildStoryConstraintEngine(nextPlan)
-      : null;
+      : (plan.constraintEngine ?? null);
+    const nextState = reconcileStateForConstraintEngine(
+      plan.state,
+      plan.constraintEngine,
+      constraintEngine,
+    );
     return this.savePlan(novelId, {
       storyInput: plan.storyInput,
       expansion: nextPlan.expansion,
@@ -348,7 +412,7 @@ export class StoryMacroPlanService {
       issues: plan.issues,
       lockedFields: plan.lockedFields,
       constraintEngine,
-      state: plan.state,
+      state: nextState,
     });
   }
 
@@ -380,6 +444,10 @@ export class StoryMacroPlanService {
       };
       decomposition?: Partial<StoryDecomposition>;
       constraints?: string[];
+      mechanics?: BookMechanicsDecision | null;
+      roadmap?: (Omit<BookRoadmap, "stages"> & {
+        stages?: Array<Omit<BookRoadmap["stages"][number], "stageId"> & { stageId?: string }>;
+      }) | null;
       lockedFields?: StoryMacroLocks;
     },
   ): Promise<StoryMacroPlan> {
@@ -406,12 +474,29 @@ export class StoryMacroPlanService {
       constraints: input.constraints !== undefined
         ? normalizeConstraints(input.constraints)
         : (previousEditablePlan?.constraints ?? []),
+      mechanics: input.mechanics !== undefined
+        ? normalizeBookMechanics(input.mechanics)
+        : (previousEditablePlan?.mechanics ?? null),
+      roadmap: input.roadmap !== undefined
+        ? normalizeBookRoadmap(input.roadmap)
+        : (previousEditablePlan?.roadmap ?? null),
     };
+    const hasExplicitMechanicsOrRoadmapChange = input.mechanics !== undefined || input.roadmap !== undefined;
     const nextExpansion = hasMeaningfulExpansion(nextEditablePlan.expansion) ? nextEditablePlan.expansion : null;
     const nextDecomposition = hasMeaningfulDecomposition(nextEditablePlan.decomposition) ? nextEditablePlan.decomposition : null;
-    const nextConstraintEngine = nextDecomposition && isDecompositionComplete(nextDecomposition) && nextExpansion
-      ? buildStoryConstraintEngine(nextEditablePlan)
-      : (previousPlan?.constraintEngine ?? null);
+    const canBuildConstraintEngine = Boolean(nextDecomposition && isDecompositionComplete(nextDecomposition) && nextExpansion);
+    let nextConstraintEngine = previousPlan?.constraintEngine ?? null;
+    if (canBuildConstraintEngine) {
+      nextConstraintEngine = buildStoryConstraintEngine(nextEditablePlan);
+    } else if (hasExplicitMechanicsOrRoadmapChange) {
+      throw new AppError("请先完成故事引擎拆解，再修改或清空全书运行机制或阶段发展路线。", 400, { uiMessage: { key: "serviceErrors:analyzeTheStoryEngineBeforeEditingOrClearingTheBook" } });
+    }
+
+    const nextState = reconcileStateForConstraintEngine(
+      previousPlan?.state ?? EMPTY_STATE,
+      previousPlan?.constraintEngine,
+      nextConstraintEngine,
+    );
 
     return this.savePlan(novelId, {
       storyInput: nextStoryInput,
@@ -421,7 +506,7 @@ export class StoryMacroPlanService {
       issues: previousPlan?.issues ?? [],
       lockedFields: nextLockedFields,
       constraintEngine: nextConstraintEngine,
-      state: previousPlan?.state ?? EMPTY_STATE,
+      state: nextState,
     });
   }
 

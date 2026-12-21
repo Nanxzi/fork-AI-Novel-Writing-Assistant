@@ -13,7 +13,6 @@
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest"><strong>⬇ Download the desktop app</strong></a> ·
   <a href="https://demo.biznovelstudio.com"><strong>▶ Live demo</strong></a> ·
   <a href="https://biznovelstudio.com"><strong>🌐 Website &amp; docs</strong></a> ·
-  <a href="https://community.biznovelstudio.com"><strong>💬 Forum</strong></a> ·
   <a href="#quick-start"><strong>🚀 Quick start</strong></a> ·
   <a href="#run-from-source">Run from source</a> ·
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues">Report an issue</a>
@@ -48,16 +47,21 @@ All you need to start is an idea. Director V2 connects your story direction, cha
 
 ## What's new
 
-### 2026-12-13 · v0.9.4
+### 2026-12-21 · v0.9.6
 
-#### Fixes
+If v0.9.5 won't open, quit Biz Novel Studio if it is running in the background, then download and install v0.9.6 manually from GitHub Releases.
 
-- Fixed an issue in "AI chat book creation" where a longer reference-adaptation plan, story positioning, core settings, or quick-reply options could fail end-of-turn validation for being too long, losing the whole round and the plan while retries kept burning quota: plans are now smoothly trimmed to field limits before merging and saving and displayed normally, and reference-adaptation plans are guided to stay concise.
-- Fixed single-round failures in "AI chat book creation" showing only a generic message, duplicated on the page: the real failure reason is now clearly recorded and shown directly in the current round, making it easy to locate the problem and adjust before retrying.
+#### Fixed
+
+- Fixed a startup issue in desktop v0.9.5 that left the app running in the background without showing the main window.
+
+#### Acknowledgements
+
+- Thanks to @juhuakaipingagier for sharing startup logs, identifying the cause and testing a fix in #489.
 
 [Full release history](docs/releases/release-notes.md) · [Character feature plan](docs/plans/character-system-upgrade-plan.md) · [Published desktop installers](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-The official desktop release is the **v0.9.4** five-platform installer set on GitHub Releases. Before a new build ships, download the current stable release from [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest). `v0.9.3`, `v0.9.2`, `v0.9.1`, `v0.9.0`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, and `v0.8.6` all provide complete five-platform installers, as does `v0.8.5`; `v0.8.4` lacks a Windows build, `v0.8.3` was tagged but its packaging failed so it has no installers, and the annotated `v0.8.2` tag does not correspond to a downloadable release either. See the [full release history](docs/releases/release-notes.md) for features and credits. Development features need to be verified in a source environment.
+Check GitHub Releases for **v0.9.6** availability on each platform. `v0.9.4`, `v0.9.3`, `v0.9.2`, `v0.9.1`, `v0.9.0`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, and `v0.8.6` all provide complete five-platform installers, as does `v0.8.5`; `v0.8.4` lacks a Windows build, `v0.8.3` was tagged but its packaging failed so it has no installers, and the annotated `v0.8.2` tag does not correspond to a downloadable release either. See the [full release history](docs/releases/release-notes.md) for features and credits. Development features need to be verified in a source environment.
 
 ## Sponsors and support
 
@@ -386,6 +390,8 @@ Web development accesses the server through Vite's same-origin `/api` proxy by d
 | `pnpm dev:site` | Preview the public intro and documentation site |
 | `pnpm build` | Build the shared package, server, and web client |
 | `pnpm typecheck` | Type-check the shared package, server, client, and desktop |
+| `pnpm verify:delivery` | Run the same build, contract checks, and isolated API tests as the PR workflow |
+| `pnpm test:e2e` | Build and run HTTP end-to-end tests without a running server or model credentials |
 | `pnpm test` | Run the server's fast tests |
 | `pnpm test:client` | Run client tests |
 | `pnpm check:docs-manifest` | Check the public documentation manifest and stage descriptions |

@@ -68,6 +68,7 @@ function harness(options = {}) {
     "@/api/directorBookOpeningAgent": {
       sendBookOpeningMessage: async (id, input) => { sent.push({ id, input }); return { success: true, data: { turnId: "new-turn" } }; },
       launchBookOpeningSession: async (id, input) => { launched.push({ id, input }); return { success: true, data: { title: "Novel", route: "/director" } }; },
+      suggestBookOpeningEndingOptions: async () => ({ success: true, data: { options: [], note: null } }),
     },
     "@/components/agentConversation/useAgentReplyPreview": { useAgentReplyPreview: () => null },
     "@/components/agentConversation/AgentThinking": {},
@@ -76,6 +77,7 @@ function harness(options = {}) {
     "@/components/ui/button": { Button: "Button" },
     "@/components/ui/toast": { toast: { success() {}, error() {} } },
     "./BookOpeningBriefPanel": { BookOpeningBriefPanel: "BriefPanel" },
+    "./BookOpeningTrialDialog": { BookOpeningTrialDialog: "TrialDialog" },
     "lucide-react": {},
   };
   const exports = {};

@@ -1,45 +1,127 @@
 import type { PrismaClient } from "@prisma/client";
 import type { CreativeCarryoverContract } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
-import { DIRECTOR_MIN_TARGET_CHAPTER_COUNT, type DirectorCandidate, type DirectorConfirmRequest } from "@ai-novel/shared/types/novelDirector";
+import {
+  DIRECTOR_MAX_TARGET_CHAPTER_COUNT,
+  DIRECTOR_MIN_TARGET_CHAPTER_COUNT,
+  type DirectorCandidate,
+  type DirectorConfirmRequest,
+} from "@ai-novel/shared/types/novelDirector";
+import {
+  clampBookDefaultChapterLength,
+  resolveLengthBudgetContract,
+} from "@ai-novel/shared/types/chapterLengthControl";
+import { getWritingLanguageScaleDefaults } from "@ai-novel/shared/types/writingLanguageDefaults";
 import type {
   BookOpeningBrief,
+  BookOpeningTrialPreference,
   BookOpeningTurnPayload,
   LaunchBookOpeningInput,
   LaunchBookOpeningResult,
 } from "@ai-novel/shared/types/director/bookOpeningAgent";
+import type { BookGoal } from "@ai-novel/shared/types/director/bookGoal";
 import { AppError } from "../../../middleware/errorHandler";
 import { creativeCarryoverContractService } from "../../../services/novel/director/reference";
 import { getLLMSelectionSettings } from "../../../services/settings/LLMSelectionSettingsService";
+import {
+  attachTentativeBookGoalStatement,
+  buildFallbackBookGoalFromStatement,
+  buildOpeningBriefBookGoalContext,
+  organizeBookGoalFromInput,
+} from "../bookGoal";
 import { launchNewDirectorBook } from "../newBook";
 import { isOpeningBriefLaunchable } from "./brief";
 import { resolveOpeningReferenceBrief } from "./reference";
+import { formatTrialPreferenceForLaunch, listOpeningTrialScenes, toTrialPreference } from "./trial";
+
+export function resolveOpeningEndingSelection(
+  brief: BookOpeningBrief,
+  overrides?: LaunchBookOpeningInput,
+): {
+  authorConfirmedEnding: string;
+  tentativeEnding: string;
+  effectiveEndingDirection: string;
+} {
+  const hasExplicitOverride = overrides?.endingDirection !== undefined;
+  const rawOverride = typeof overrides?.endingDirection === "string"
+    ? overrides.endingDirection.trim()
+    : "";
+  const rawBriefEnding = brief.endingDirection.trim();
+
+  if (hasExplicitOverride) {
+    if (!rawOverride) {
+      return { authorConfirmedEnding: "", tentativeEnding: "", effectiveEndingDirection: "" };
+    }
+    if (overrides?.endingDirectionAuthorConfirmed) {
+      return {
+        authorConfirmedEnding: rawOverride,
+        tentativeEnding: "",
+        effectiveEndingDirection: rawOverride,
+      };
+    }
+    return {
+      authorConfirmedEnding: "",
+      tentativeEnding: rawOverride,
+      effectiveEndingDirection: rawOverride,
+    };
+  }
+
+  if (overrides?.endingDirectionAuthorConfirmed && rawBriefEnding) {
+    return {
+      authorConfirmedEnding: rawBriefEnding,
+      tentativeEnding: "",
+      effectiveEndingDirection: rawBriefEnding,
+    };
+  }
+
+  return {
+    authorConfirmedEnding: "",
+    tentativeEnding: rawBriefEnding,
+    effectiveEndingDirection: rawBriefEnding,
+  };
+}
 
 export function buildOpeningConfirmRequest(input: {
   sessionId: string;
   brief: BookOpeningBrief;
   conversationSummary: string;
+  readyToLaunch?: boolean;
   overrides?: LaunchBookOpeningInput;
   creativeCarryoverContract?: CreativeCarryoverContract;
+  adoptedTrialPreference?: BookOpeningTrialPreference | null;
+  bookGoal?: BookGoal | null;
 }): DirectorConfirmRequest {
-  const { sessionId, brief, conversationSummary, overrides } = input;
+  const { sessionId, brief, conversationSummary, readyToLaunch, overrides, adoptedTrialPreference, bookGoal } = input;
   if (brief.narrativeForm === "short_story") {
-    throw new AppError("这是短篇方案，请从开书方案中的「转到短篇创作」继续。", 400);
+    throw new AppError("这是短篇方案，请从开书方案中的「转到短篇创作」继续。", 400, { uiMessage: { key: "serviceErrors:thisIsAShortStoryContinueFromTheShortStory" } });
   }
   const workingTitle = (overrides?.workingTitle ?? brief.workingTitle).trim();
   const logline = brief.logline.trim();
   if (!workingTitle || !logline) {
-    throw new AppError("开书方案还缺少书名或一句话故事核心，请先和 AI 再聊一轮补充完整。", 400);
+    throw new AppError("开书方案还缺少书名或一句话故事核心，请先和 AI 再聊一轮补充完整。", 400, { uiMessage: { key: "serviceErrors:theProposalNeedsATitleOrAOneSentencePremise" } });
   }
 
   const writingLanguage = overrides?.writingLanguage ?? brief.writingLanguage;
-  const estimatedChapterCount = Math.max(DIRECTOR_MIN_TARGET_CHAPTER_COUNT, overrides?.estimatedChapterCount ?? brief.estimatedChapterCount ?? 80);
+  const estimatedChapterCount = Math.min(
+    DIRECTOR_MAX_TARGET_CHAPTER_COUNT,
+    Math.max(DIRECTOR_MIN_TARGET_CHAPTER_COUNT, Math.round(overrides?.estimatedChapterCount ?? brief.estimatedChapterCount ?? 80)),
+  );
+  const rawDefaultChapterLength = overrides?.defaultChapterLength
+    ?? brief.defaultChapterLength
+    ?? getWritingLanguageScaleDefaults(writingLanguage).defaultChapterLength;
+  const defaultChapterLength = clampBookDefaultChapterLength(rawDefaultChapterLength);
+  const chapterLengthBudget = resolveLengthBudgetContract(defaultChapterLength);
   const worldSetupMode = overrides?.worldSetupMode ?? brief.worldSetupMode;
   const runMode = overrides?.runMode ?? brief.runMode;
   const referenceBookAnalysisId = brief.referenceBookAnalysisId?.trim() || undefined;
   const referenceClosenessMode = referenceBookAnalysisId
     ? (overrides?.referenceClosenessMode ?? brief.referenceClosenessMode ?? "same_genre_skeleton")
     : undefined;
+  const {
+    authorConfirmedEnding,
+    tentativeEnding,
+    effectiveEndingDirection,
+  } = resolveOpeningEndingSelection(brief, overrides);
 
   const candidate: DirectorCandidate = {
     id: `opening-chat-${sessionId}`,
@@ -56,9 +138,7 @@ export function buildOpeningConfirmRequest(input: {
     sellingPoint: brief.sellingPoint || logline,
     coreConflict: brief.coreConflict || logline,
     protagonistPath: brief.protagonistPath || logline,
-    endingDirection: brief.endingDirection || (writingLanguage === "en"
-      ? "Resolve the central conflict with a satisfying emotional and plot payoff."
-      : "主角用自身成长闭合核心矛盾，给读者完整的阶段与终局回报。"),
+    endingDirection: effectiveEndingDirection,
     hookStrategy: brief.hookStrategy || logline,
     progressionLoop: brief.progressionLoop || (writingLanguage === "en"
       ? "Discover pressure -> make a decisive move -> pay off with a visible gain and raise the next stake."
@@ -76,13 +156,43 @@ export function buildOpeningConfirmRequest(input: {
     targetChapterCount: estimatedChapterCount,
   };
 
+  const trialLaunchFormat = adoptedTrialPreference
+    ? formatTrialPreferenceForLaunch(adoptedTrialPreference, writingLanguage)
+    : null;
+  const combinedStyleToneTags = Array.from(
+    new Set([
+      ...brief.toneKeywords,
+      ...(trialLaunchFormat?.styleToneTags ?? []),
+    ].map((item) => item.trim()).filter(Boolean)),
+  );
+
   const ideaLines = [
     `${writingLanguage === "en" ? "Working Title" : "暂定书名"}：${workingTitle}`,
     `${writingLanguage === "en" ? "Core Premise" : "核心设定"}：${logline}`,
     brief.sellingPoint ? `${writingLanguage === "en" ? "Selling Point" : "核心卖点"}：${brief.sellingPoint}` : null,
     brief.coreConflict ? `${writingLanguage === "en" ? "Core Conflict" : "核心冲突"}：${brief.coreConflict}` : null,
     brief.protagonistPath ? `${writingLanguage === "en" ? "Protagonist Arc" : "主角成长线"}：${brief.protagonistPath}` : null,
+    authorConfirmedEnding
+      ? `${writingLanguage === "en" ? "Ending Direction" : "结局方向"}：${authorConfirmedEnding}`
+      : (tentativeEnding
+        ? `${writingLanguage === "en" ? "Ending Direction" : "结局方向"}：${tentativeEnding}${writingLanguage === "en" ? " (tentative AI suggestion, adjustable)" : "（AI 暂定参考，非作者硬锁定）"}`
+        : null),
     brief.first30ChapterPromise ? `${writingLanguage === "en" ? "First 30 Chapters Promise" : "前 30 章承诺"}：${brief.first30ChapterPromise}` : null,
+    brief.mechanicsSummary ? `${writingLanguage === "en" ? "Operating Mechanics" : "全书适用运行机制"}：${brief.mechanicsSummary}` : null,
+    chapterLengthBudget
+      ? (writingLanguage === "en"
+        ? `Target Chapter Length: ~${chapterLengthBudget.targetWordCount} words (acceptable range: ${chapterLengthBudget.softMinWordCount}-${chapterLengthBudget.softMaxWordCount})`
+        : `每章目标字数：约 ${chapterLengthBudget.targetWordCount} 字（可接受区间 ${chapterLengthBudget.softMinWordCount}-${chapterLengthBudget.softMaxWordCount} 字）`)
+      : null,
+    trialLaunchFormat ? trialLaunchFormat.ideaGuidanceLine : null,
+    brief.aiAssumptions.length > 0
+      ? `${writingLanguage === "en" ? "Tentative AI Assumptions (adjustable, not hard locks)" : "AI 暂定假设（非作者硬锁定，不得扩写成全书禁令）"}：${brief.aiAssumptions.join("；")}`
+      : null,
+    readyToLaunch === false
+      ? (writingLanguage === "en"
+        ? "Confirmation Note: Launched early before all follow-up choices were finalized; treat AI-proposed chapter count, ending direction, and opening locale as adjustable defaults rather than hard book-wide ceilings."
+        : "确认范围提示：作者在开书讨论未全部收尾前即启动规划；方案中由 AI 暂定补全的篇幅、终局与开篇地点仅作可调整默认项，不得硬化为全书唯一舞台或不可突破的红线。")
+      : null,
     referenceBookAnalysisId && brief.referenceBookTitle
       ? `${writingLanguage === "en" ? "Reference Book" : "参考作品"}：${brief.referenceBookTitle}（${referenceClosenessMode === "structure_only" ? (writingLanguage === "en" ? "Structure reference" : "结构借鉴") : (writingLanguage === "en" ? "Same-genre re-imagining" : "同题仿写")}）`
       : null,
@@ -99,8 +209,9 @@ export function buildOpeningConfirmRequest(input: {
     writingLanguage,
     writingMode: "original",
     bookSellingPoint: brief.sellingPoint || undefined,
-    styleTone: brief.toneKeywords.length > 0 ? brief.toneKeywords.join("、") : undefined,
+    styleTone: combinedStyleToneTags.length > 0 ? combinedStyleToneTags.join("、") : undefined,
     estimatedChapterCount,
+    defaultChapterLength,
     genreId: brief.genreId || undefined,
     primaryStoryModeId: brief.primaryStoryModeId || undefined,
     targetAudience: brief.targetAudience || undefined,
@@ -111,8 +222,10 @@ export function buildOpeningConfirmRequest(input: {
       : undefined,
     referenceClosenessMode,
     ...(input.creativeCarryoverContract ? { creativeCarryoverContract: input.creativeCarryoverContract } : {}),
+    ...(bookGoal ? { bookGoal } : {}),
     worldSetupMode,
     runMode,
+    ...(overrides?.polishChapterTitles ? { polishChapterTitles: true } : {}),
     provider: overrides?.provider as LLMProvider | undefined,
     model: overrides?.model,
     candidate,
@@ -177,19 +290,73 @@ export async function launchBookFromOpeningSession(input: {
   }
 
   if (!isOpeningBriefLaunchable(latestPayload.brief)) {
-    throw new AppError("开书方案还不够完整，请先和 AI 确认书名与故事核心后再开书。", 400);
+    throw new AppError("开书方案还不够完整，请先和 AI 确认书名与故事核心后再开书。", 400, { uiMessage: { key: "serviceErrors:confirmTheTitleAndPremiseWithAiBeforeCreatingThe" } });
   }
 
   const { brief: referenceBrief } = await resolveOpeningReferenceBrief(latestPayload.brief, overrides ?? {});
+  let adoptedTrialPreference: BookOpeningTrialPreference | null = null;
+  if (overrides?.adoptedTrialId !== null) {
+    const trialState = await listOpeningTrialScenes(db, sessionId);
+    if (typeof overrides?.adoptedTrialId === "string") {
+      const explicitScene = trialState.trialScenes.find(
+        (scene) => scene.id === overrides.adoptedTrialId && scene.status === "completed",
+      );
+      if (!explicitScene) {
+        throw new AppError("所选的试写定调已失效或尚未完成，请刷新后重试。", 400, { uiMessage: { key: "serviceErrors:theSelectedSampleIsNoLongerAvailableOrStillBeing" } });
+      }
+      adoptedTrialPreference = toTrialPreference(explicitScene);
+    } else {
+      adoptedTrialPreference = trialState.adoptedTrialPreference;
+    }
+  }
   const creativeCarryoverContract = referenceBrief.narrativeForm === "short_story"
     ? undefined
     : await generateOpeningCarryover(referenceBrief, overrides);
+  const {
+    authorConfirmedEnding,
+    tentativeEnding,
+    effectiveEndingDirection,
+  } = resolveOpeningEndingSelection(referenceBrief, overrides);
+  let initialBookGoal: BookGoal | null = overrides?.bookGoal ?? null;
+  if (!initialBookGoal && referenceBrief.narrativeForm !== "short_story" && (authorConfirmedEnding || tentativeEnding)) {
+    try {
+      const writingLanguage = overrides?.writingLanguage ?? referenceBrief.writingLanguage;
+      const estimatedChapterCount = overrides?.estimatedChapterCount ?? referenceBrief.estimatedChapterCount ?? 80;
+      const bookContextText = buildOpeningBriefBookGoalContext(referenceBrief, {
+        estimatedChapterCount,
+        writingLanguage,
+      });
+      const authorConfirmed = authorConfirmedEnding.trim().length > 0;
+      initialBookGoal = await organizeBookGoalFromInput({
+        authorStatement: authorConfirmed ? authorConfirmedEnding : "",
+        authorStatementConfirmed: authorConfirmed,
+        bookContextText,
+        tentativeAiEndingDirection: authorConfirmed ? undefined : tentativeEnding,
+        aiAssumptions: referenceBrief.aiAssumptions,
+        writingLanguage,
+        provider: overrides?.provider,
+        model: overrides?.model,
+      });
+      if (initialBookGoal && !authorConfirmed && tentativeEnding) {
+        initialBookGoal = attachTentativeBookGoalStatement(initialBookGoal, tentativeEnding);
+      }
+    } catch (error) {
+      console.warn("[book-opening] Initial book goal organization failed; continuing launch", {
+        sessionId,
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+      initialBookGoal = buildFallbackBookGoalFromStatement(authorConfirmedEnding);
+    }
+  }
   const confirmRequest = buildOpeningConfirmRequest({
     sessionId,
     brief: referenceBrief,
     conversationSummary,
+    readyToLaunch: latestPayload.readyToLaunch,
     overrides,
     creativeCarryoverContract,
+    adoptedTrialPreference,
+    bookGoal: initialBookGoal,
   });
 
   const launched = await launchNewDirectorBook(confirmRequest, sessionId, "original_opening");
@@ -198,7 +365,9 @@ export async function launchBookFromOpeningSession(input: {
     brief: {
       ...referenceBrief,
       workingTitle: confirmRequest.title ?? latestPayload.brief.workingTitle,
+      endingDirection: effectiveEndingDirection,
       estimatedChapterCount: confirmRequest.estimatedChapterCount ?? latestPayload.brief.estimatedChapterCount,
+      defaultChapterLength: confirmRequest.defaultChapterLength ?? latestPayload.brief.defaultChapterLength ?? null,
       writingLanguage: confirmRequest.writingLanguage ?? latestPayload.brief.writingLanguage,
       worldSetupMode: confirmRequest.worldSetupMode ?? latestPayload.brief.worldSetupMode,
       runMode: (confirmRequest.runMode as BookOpeningBrief["runMode"] | undefined) ?? latestPayload.brief.runMode,

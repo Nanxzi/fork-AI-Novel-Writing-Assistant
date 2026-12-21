@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { DesktopUiLocale } from "./locale/contract";
 
 const APP_NAME = "AI-Novel-Writing-Assistant-v2";
 const PORTABLE_DATA_SUFFIX = "-data";
@@ -14,7 +15,8 @@ export interface DesktopRuntimeConfig {
   appVersion: string;
   isPortable: boolean;
   updateChannel: string;
-  uiLocale?: "zh-CN" | "en";
+  uiLocale?: DesktopUiLocale;
+  uiFontSize?: import("./locale").DesktopUiFontSize;
 }
 
 function resolvePortableDesktopAppDataDir(): string | null {
@@ -100,6 +102,10 @@ export function resolveDesktopResourcesDir(): string {
 
 export function resolveRendererIndexHtml(): string {
   return path.join(resolveDesktopResourcesDir(), "client", "dist", "index.html");
+}
+
+export function resolveRendererClientDistDir(): string {
+  return path.dirname(resolveRendererIndexHtml());
 }
 
 export function resolveDesktopWindowIcon(): string {

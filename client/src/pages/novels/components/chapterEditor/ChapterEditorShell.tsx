@@ -15,6 +15,7 @@ import type {
   ChapterEditorRevisionScope,
   ChapterEditorTargetRange,
   ChapterEditorWorkspaceResponse,
+  ReviewIssue,
 } from "@ai-novel/shared/types/novel";
 import type { HumanStyleIssueTag } from "@ai-novel/shared/types/styleEngine";
 import { useCandidateAcceptance, useCandidateReview } from "./review";
@@ -23,16 +24,25 @@ import {
   readChapterQualityDebtDetails,
   type ChapterQualityDebtDetails,
 } from "@ai-novel/shared/types/chapterQualityLoop";
-import { AlertTriangle, Loader2, PanelLeftOpen, PanelRightOpen } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, History, Loader2, Lock, LockOpen, PanelLeftOpen, PanelRightOpen, X } from "lucide-react";
 import { createNovelSnapshot, previewChapterAiRevision, previewChapterCursorContinuation, resolveChapterAuditIssue, reviewNovelChapter, updateNovelChapter } from "@/api/novel";
 import { getNovelHumanStyleFeedback, recordNovelHumanStyleFeedback, removeNovelHumanStyleFeedback, setNovelChapterProvenance } from "@/api/novel/chapters";
 
 import { buildHumanFeedbackInstruction, buildHumanFeedbackRepairBrief } from "@/pages/directorNext/workspace/selectionRange";
+import { resolveRevisionFocusParagraph } from "@/pages/directorNext/workspace/editing/directorChapterAdapter";
 import { queryKeys } from "@/api/queryKeys";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { useLLMStore } from "@/store/llmStore";
 import ChapterEditorDirectorPanel from "./ChapterEditorDirectorPanel";
+import type { FocusedReviewResult } from "./assistant/FocusedReviewPanel";
+import {
+  advanceFocusedReviewFocus,
+  EMPTY_FOCUSED_REVIEW_FOCUS,
+  locateFocusedReviewIssues,
+  resolveChapterEditorFocus,
+  resolveFocusedReviewRange,
+} from "./assistant/focusedReviewEvidence";
 import ChapterEditorSidebar from "./ChapterEditorSidebar";
 import ChapterVersionDrawer from "./ChapterVersionDrawer";
 import ChapterTextEditor from "./ChapterTextEditor";
@@ -123,6 +133,9 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
   const lastPreviewDiagnosticRef = useRef<ChapterEditorDiagnosticCard | undefined>(undefined);
   const lastContinuationRequestRef = useRef<ChapterEditorCursorContinuationRequest | null>(null);
   const initialImpactKeyRef = useRef<string | null>(null);
+  const initialRevisionFocusKeyRef = useRef<string | null>(null);
+  const [activeRevisionFocusParagraph, setActiveRevisionFocusParagraph] = useState<number | null>(null);
+  const [dismissedRevisionFocusKey, setDismissedRevisionFocusKey] = useState<string | null>(null);
   const pendingContrastRef = useRef<{ issueTags: HumanStyleIssueTag[]; feedbackNote?: string } | null>(null);
   const qualityDebtDetails = useMemo(
     () => readChapterQualityDebtDetails(chapter?.riskFlags),
@@ -135,6 +148,11 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
   const [session, setSession] = useState<ChapterEditorSessionState>(EMPTY_SESSION);
   const [revisionScope, setRevisionScope] = useState<ChapterEditorRevisionScope>("selection");
   const [revisionInstruction, setRevisionInstruction] = useState("");
+  const [focusedReviewInstruction, setFocusedReviewInstruction] = useState("");
+  const [focusedReviewResult, setFocusedReviewResult] = useState<FocusedReviewResult | null>(null);
+  const [focusedReviewError, setFocusedReviewError] = useState<string | null>(null);
+  const [focusedReviewIssueIndex, setFocusedReviewIssueIndex] = useState<number | null>(null);
+  const [focusedReviewCandidateCursor, setFocusedReviewCandidateCursor] = useState(0);
   const [selectedIssueTags, setSelectedIssueTags] = useState<HumanStyleIssueTag[]>([]);
   const [saveContrastOnAccept, setSaveContrastOnAccept] = useState(false);
   const [provenanceOverride, setProvenanceOverride] = useState<import("@ai-novel/shared/types/novel").ChapterAuthorProvenance | null>(null);
@@ -149,6 +167,10 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     busy: session.status !== "idle",
   });
   const { contentDraft, savedContent, isDirty, hasExternalChange, restored, storageError } = draft;
+  const focusedReviewStale = Boolean(
+    focusedReviewResult
+    && focusedReviewResult.contentSnapshot !== normalizeChapterContent(contentDraft),
+  );
 
   useEffect(() => {
     setSaveStatus("idle");
@@ -156,6 +178,11 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     setCursorOffset(null);
     setSession(EMPTY_SESSION);
     setRevisionInstruction("");
+    setFocusedReviewInstruction("");
+    setFocusedReviewResult(null);
+    setFocusedReviewError(null);
+    setFocusedReviewIssueIndex(null);
+    setFocusedReviewCandidateCursor(0);
     setSelectedIssueTags([]);
     setSaveContrastOnAccept(false);
     setProvenanceOverride(null);
@@ -168,6 +195,9 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     setFocusRequestKey(0);
     lastContinuationRequestRef.current = null;
     initialImpactKeyRef.current = null;
+    initialRevisionFocusKeyRef.current = null;
+    setActiveRevisionFocusParagraph(null);
+    setDismissedRevisionFocusKey(null);
   }, [chapter?.id]);
 
   useEffect(() => {
@@ -195,6 +225,36 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
   );
   const assistantDiagnosticCard = selectedDiagnosticCard
     ?? (!selection && cursorOffset === null && revisionScope === "selection" ? primaryDiagnosticCard : null);
+  const clearFocusedReviewFocus = () => {
+    setFocusedReviewIssueIndex(EMPTY_FOCUSED_REVIEW_FOCUS.issueIndex);
+    setFocusedReviewCandidateCursor(EMPTY_FOCUSED_REVIEW_FOCUS.candidateCursor);
+  };
+
+  const focusedReviewRange = useMemo(
+    () => resolveFocusedReviewRange({
+      stale: focusedReviewStale,
+      locations: focusedReviewResult?.locations,
+      focus: { issueIndex: focusedReviewIssueIndex, candidateCursor: focusedReviewCandidateCursor },
+      hasManualCursorOrSelection: Boolean(selection) || cursorOffset !== null,
+      hasDiagnosticFocus: Boolean(selectedDiagnosticCard?.anchorRange),
+    }),
+    [
+      cursorOffset,
+      focusedReviewCandidateCursor,
+      focusedReviewIssueIndex,
+      focusedReviewResult,
+      focusedReviewStale,
+      selectedDiagnosticCard?.anchorRange,
+      selection,
+    ],
+  );
+  const editorFocus = resolveChapterEditorFocus({
+    isIdle: session.status === "idle",
+    selection: selection ? { from: selection.from, to: selection.to } : null,
+    cursorOffset,
+    diagnosticRange: selectedDiagnosticCard?.anchorRange ?? null,
+    focusedReviewRange,
+  });
   const actionContext = assistantDiagnosticCard ? "diagnostic" : selection ? "selection" : cursorOffset !== null ? "cursor" : "chapter";
   const selectedDiagnosticSelection = useMemo(
     () => toSelectionFromRange(contentDraft, selectedDiagnosticCard?.anchorRange ?? null),
@@ -225,6 +285,10 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
   };
 
   const leaveEditor = (action?: () => void) => {
+    if (props.externalLeaveGuard) {
+      action?.();
+      return;
+    }
     if (isBusy) {
       toast.error(uiI18n.t("presentation.waitForTheCurrentOperationToFinishBeforeLeaving", {ns: "chapterEditor"}));
       return;
@@ -266,28 +330,52 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
   });
 
   const reviewMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async ({ focusRequest }: { focusRequest?: string } = {}) => {
       if (!chapter) {
         throw createUiMessageError({ key: "chapterEditor:presentation.noChapterIsSelected" });
       }
       if (isDirty || saveMutation.isPending) {
         throw createUiMessageError({ key: "chapterEditor:presentation.saveTheManuscriptBeforeRequestingAnotherReview" });
       }
-      return reviewNovelChapter(novelId, chapter.id, {
+      const contentSnapshot = normalizeChapterContent(savedContent);
+      const data = await reviewNovelChapter(novelId, chapter.id, {
         provider: llm.provider,
         model: llm.model,
         temperature: 0.1,
-        content: savedContent,
+        content: contentSnapshot,
+        focusRequest,
       });
+      if (focusRequest && (!data.success || !data.data?.score || !Array.isArray(data.data.issues))) {
+        throw createUiMessageError({ key: "chapterEditor:focusedReviewFailed" });
+      }
+      return { data, contentSnapshot };
     },
-    onSuccess: async (response) => {
+    onSuccess: async (result, variables) => {
+      const response = result.data;
+      if (variables.focusRequest) {
+        const { issues, score } = response.data!;
+        setFocusedReviewResult({
+          score,
+          issues,
+          contentSnapshot: result.contentSnapshot,
+          locations: locateFocusedReviewIssues(result.contentSnapshot, issues),
+        });
+        setFocusedReviewIssueIndex(null);
+        setFocusedReviewCandidateCursor(0);
+        setFocusedReviewError(null);
+        toast.success(uiI18n.t("focusedReviewComplete", { ns: "chapterEditor" }));
+        return;
+      }
       await invalidateChapterQueries();
       const assessment = response.data?.qualityAssessment;
       toast.success(assessment?.recommendedAction === "continue"
         ? uiI18n.t("presentation.reviewPassedThisChapterSOutstandingQualityNoticesAre", {ns: "chapterEditor"})
         : uiI18n.t("presentation.reviewCompletedAiFoundIssuesThatStillNeedAttention", {ns: "chapterEditor"}));
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (variables?.focusRequest) {
+        setFocusedReviewError(error instanceof Error ? presentErrorMessage(error) : uiI18n.t("focusedReviewFailed", { ns: "chapterEditor" }));
+      }
       toast.error(error instanceof Error ? presentErrorMessage(error) : uiI18n.t("presentation.reviewFailedTryAgainLater", {ns: "chapterEditor"}));
     },
   });
@@ -694,12 +782,38 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     setCursorOffset(null);
     setSelectedDiagnosticId(null);
     setRevisionScope("selection");
+    setRevisionInstruction(impact.instruction);
     setFocusRequestKey((current) => current + 1);
     runRevision("freeform", "selection", {
       instruction: impact.instruction,
       selectionOverride: target,
     });
   }, [contentDraft, isBusy, props.initialImpact, session.status]);
+
+  useEffect(() => {
+    const focus = props.initialRevisionFocus;
+    if (!focus || initialRevisionFocusKeyRef.current === focus.key || isBusy || session.status !== "idle") {
+      return;
+    }
+    const resolved = resolveRevisionFocusParagraph(contentDraft, focus);
+    initialRevisionFocusKeyRef.current = focus.key;
+    if (focus.instruction.trim()) {
+      setRevisionInstruction(focus.instruction.trim());
+    }
+    if (!resolved) {
+      return;
+    }
+    const target = getParagraphSelection(contentDraft, resolved.paragraph);
+    if (!target) {
+      return;
+    }
+    setActiveRevisionFocusParagraph(resolved.paragraph);
+    setSelection(target);
+    setCursorOffset(null);
+    setSelectedDiagnosticId(null);
+    setRevisionScope("selection");
+    setFocusRequestKey((current) => current + 1);
+  }, [contentDraft, isBusy, props.initialRevisionFocus, session.status]);
 
   const handleRunOperation = (operation: ChapterEditorOperation, customInstruction?: string) => {
     runRevision(
@@ -792,11 +906,13 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     setSelection(null);
     setCursorOffset(null);
     setSelectedDiagnosticId(null);
+    clearFocusedReviewFocus();
   };
 
   const handleFocusDiagnostic = (card: ChapterEditorDiagnosticCard) => {
     if (isBusy || session.status !== "idle") return;
     setFocusRequestKey(0);
+    clearFocusedReviewFocus();
     if (selectedDiagnosticId === card.id) {
       setSelectedDiagnosticId(null);
       return;
@@ -820,6 +936,7 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     }
     flushSync(() => {
       setSelectedDiagnosticId(card.id);
+      clearFocusedReviewFocus();
       setSelection(target ?? toSelectionFromRange(contentDraft, { from: 0, to: contentDraft.length }));
       setCursorOffset(null);
       setRevisionScope(card.recommendedScope);
@@ -854,6 +971,44 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
     runRevision("freeform", revisionScope, {
       instruction: note,
     });
+  };
+
+  const handleRunFocusedReview = () => {
+    const focusRequest = focusedReviewInstruction.trim();
+    if (!focusRequest) return;
+    if (isDirty || saveMutation.isPending) {
+      setFocusedReviewError(uiI18n.t("focusedReviewSaveFirst", { ns: "chapterEditor" }));
+      return;
+    }
+    setFocusedReviewResult(null);
+    clearFocusedReviewFocus();
+    setFocusedReviewError(null);
+    reviewMutation.mutate({ focusRequest });
+  };
+
+  const handleLocateFocusedReviewIssue = (issueIndex: number) => {
+    if (focusedReviewStale || !focusedReviewResult) return;
+    const nextFocus = advanceFocusedReviewFocus(
+      { issueIndex: focusedReviewIssueIndex, candidateCursor: focusedReviewCandidateCursor },
+      focusedReviewResult.locations,
+      issueIndex,
+    );
+    if (!nextFocus) return;
+    setSelection(null);
+    setCursorOffset(null);
+    setSelectedDiagnosticId(null);
+    setFocusedReviewIssueIndex(nextFocus.issueIndex);
+    setFocusedReviewCandidateCursor(nextFocus.candidateCursor);
+    setFocusRequestKey((current) => current + 1);
+  };
+
+  const handleUseFocusedReviewSuggestion = (issue: ReviewIssue) => {
+    setRevisionScope("chapter");
+    setSelection(null);
+    setCursorOffset(null);
+    setSelectedDiagnosticId(null);
+    clearFocusedReviewFocus();
+    setRevisionInstruction(`${uiI18n.t("focusedReviewApplyPrefix", { ns: "chapterEditor" })}${issue.fixSuggestion}`);
   };
 
   const handleQuickHumanFeedback = (input: {
@@ -972,53 +1127,105 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
         variant="outline"
         className="w-full border-amber-300 bg-white/70 hover:bg-white"
         disabled={isDirty || saveMutation.isPending || reviewMutation.isPending}
-        onClick={() => reviewMutation.mutate()}
+        onClick={() => reviewMutation.mutate({})}
       >
         {reviewMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
         {uiI18n.t("reviewAgainToConfirm", {ns: "chapterEditor"})}</Button>
     </section>
   ) : null;
 
+  const showRevisionFocusBanner = Boolean(
+    props.initialRevisionFocus && dismissedRevisionFocusKey !== props.initialRevisionFocus.key,
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
-      {props.initialImpact ? (
-        <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-primary/5 px-4 py-3 text-sm">
-          <span className="font-medium">{t("reviewCharacterImpact")}</span>
-          <span className="text-muted-foreground">{t("impactParagraph", { paragraph: props.initialImpact.paragraph })}</span>
-        </div>
-      ) : null}
-      {(restored || hasExternalChange || storageError) ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
-          <span>{storageError ? uiI18n.t("yourBrowserCannotSaveTheLocalDraftSaveIt", {ns: "chapterEditor"}) : hasExternalChange ? uiI18n.t("aNewerSavedVersionIsAvailableYourDraftHas", {ns: "chapterEditor"}) : uiI18n.t("yourUnsavedManuscriptDraftHasBeenRestored", {ns: "chapterEditor"})}</span>
-          {hasExternalChange ? <Button size="sm" variant="outline" onClick={draft.loadSavedVersion}>{uiI18n.t("loadTheNewerSavedVersion", {ns: "chapterEditor"})}</Button> : null}
-        </div>
-      ) : null}
-      {effectiveLayout !== "standard" ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 text-sm">
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Single unified 48px editor top bar across all layout modes */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2.5">
           {props.headerExtra}
-          {onBack ? <Button size="sm" variant="outline" onClick={() => leaveEditor(onBack)}>{props.backLabel ?? uiI18n.t("backToChapterProduction", {ns: "chapterEditor"})}</Button> : null}
-          <span className="truncate font-medium"><UiText namespace="chapterEditor" messageKey="chapter" values={{order: (chapter.order), value2: (chapter.title?.trim() || uiI18n.t("untitledChapter", {ns: "chapterEditor"}))}} /></span>
-          <span className="shrink-0 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-foreground">{chapterProvenanceText}</span>
-          <span className="shrink-0 text-xs text-muted-foreground"><UiText namespace="chapterEditor" messageKey="characters" values={{wordCount: (wordCount), headerSaveLabel: (headerSaveLabel)}} /></span>
-          <Button size="sm" variant="outline" onClick={() => lockMutation.mutate(!isChapterLocked)} disabled={isDirty || lockMutation.isPending || saveMutation.isPending} title={isDirty ? t("saveBeforeLockChange") : undefined}>
-            {lockMutation.isPending ? t("updatingLock") : isChapterLocked ? t("proseUnlock", { ns: "directorNext" }) : t("proseFinalizeAndLock", { ns: "directorNext" })}
-          </Button>
-          <Button size="sm" onClick={() => saveMutation.mutate(contentDraft)} disabled={isChapterLocked || !isDirty || saveMutation.isPending}>
-            {isChapterLocked ? t("locked") : saveMutation.isPending ? uiI18n.t("savingEllipsis", {ns: "chapterEditor"}) : uiI18n.t("saveButton", {ns: "chapterEditor"})}
-          </Button>
-          <Button size="sm" variant="outline" onClick={() => setIsVersionDrawerOpen(true)}>{uiI18n.t("viewChapterVersions", {ns: "chapterEditor"})}</Button>
-          {qualityDebtDetails ? (
-            <Button size="sm" variant="ghost" className="text-amber-700 hover:text-amber-800" onClick={openQualityNotice}>
-              <AlertTriangle className="mr-1 h-4 w-4" />{uiI18n.t("qualityNeedsAttention", {ns: "chapterEditor"})}</Button>
+          {onBack ? (
+            <Button size="sm" variant="ghost" className="h-8 shrink-0 gap-1.5 px-2.5 text-muted-foreground hover:text-foreground" onClick={() => leaveEditor(onBack)}>
+              <ArrowLeft className="size-3.5" aria-hidden="true" />
+              <span>{props.backLabel ?? uiI18n.t("backToChapterProduction", { ns: "chapterEditor" })}</span>
+            </Button>
           ) : null}
-          {(workspace?.diagnosticCards.length ?? 0) > 0 ? (
-            <Button size="sm" variant="ghost" onClick={() => setLayoutMode("standard")}><UiText namespace="chapterEditor" messageKey="issuesToAddressUseTheStandardLayoutToReview" values={{length: (workspace?.diagnosticCards.length)}} /></Button>
+          <span className="h-4 w-px shrink-0 bg-border/70" aria-hidden="true" />
+          <h2 className="truncate text-sm font-semibold text-foreground">
+            <UiText namespace="chapterEditor" messageKey="chapter" values={{ order: chapter.order, value2: chapter.title?.trim() || uiI18n.t("untitledChapter", { ns: "chapterEditor" }) }} />
+          </h2>
+          <span className="hidden shrink-0 text-xs text-muted-foreground md:inline">
+            <UiText namespace="chapterEditor" messageKey="characters" values={{ wordCount, headerSaveLabel }} />
+          </span>
+          {chapterProvenanceText ? (
+            <span className={`hidden shrink-0 text-xs lg:inline ${isChapterLocked ? "font-medium text-primary" : "text-muted-foreground/80"}`}>
+              · {chapterProvenanceText}
+            </span>
           ) : null}
         </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {qualityDebtDetails ? (
+            <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs text-amber-700 hover:text-amber-800" onClick={openQualityNotice}>
+              <AlertTriangle className="mr-1 size-3.5" aria-hidden="true" />
+              {uiI18n.t("qualityNeedsAttention", { ns: "chapterEditor" })}
+            </Button>
+          ) : null}
+          {effectiveLayout !== "standard" && (workspace?.diagnosticCards.length ?? 0) > 0 ? (
+            <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setLayoutMode("standard")}>
+              <UiText namespace="chapterEditor" messageKey="issuesToAddressUseTheStandardLayoutToReview" values={{ length: workspace?.diagnosticCards.length }} />
+            </Button>
+          ) : null}
+          <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground" onClick={() => setIsVersionDrawerOpen(true)}>
+            <History className="size-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">{uiI18n.t("viewChapterVersions", { ns: "chapterEditor" })}</span>
+          </Button>
+          <Button
+            size="sm"
+            variant={isChapterLocked ? "outline" : "ghost"}
+            className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => lockMutation.mutate(!isChapterLocked)}
+            disabled={isDirty || lockMutation.isPending || saveMutation.isPending}
+            title={isDirty ? t("saveBeforeLockChange") : undefined}
+          >
+            {isChapterLocked ? <LockOpen className="size-3.5" aria-hidden="true" /> : <Lock className="size-3.5" aria-hidden="true" />}
+            <span className="hidden sm:inline">
+              {lockMutation.isPending ? t("updatingLock") : isChapterLocked ? t("proseUnlock", { ns: "directorNext" }) : t("proseFinalizeAndLock", { ns: "directorNext" })}
+            </span>
+          </Button>
+          {isChapterLocked ? (
+            <span className="inline-flex h-8 items-center rounded-md bg-muted/60 px-2.5 text-xs text-muted-foreground">
+              {t("locked")}
+            </span>
+          ) : isDirty || saveMutation.isPending ? (
+            <Button
+              size="sm"
+              className="h-8 px-3 text-xs"
+              onClick={() => saveMutation.mutate(contentDraft)}
+              disabled={saveMutation.isPending}
+              title={uiI18n.t("saveManuscriptCtrlCmdS", { ns: "chapterEditor" })}
+              aria-keyshortcuts="Control+S Meta+S"
+            >
+              {saveMutation.isPending ? uiI18n.t("savingEllipsis", { ns: "chapterEditor" }) : uiI18n.t("saveCtrlCmdS", { ns: "chapterEditor" })}
+            </Button>
+          ) : (
+            <span className="inline-flex h-8 items-center gap-1 px-2 text-xs text-muted-foreground" aria-live="polite">
+              <Check className="size-3.5 text-emerald-600" aria-hidden="true" />
+              <span>{headerSaveLabel}</span>
+            </span>
+          )}
+        </div>
+      </header>
+
+      {(restored || hasExternalChange || storageError) ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          <span>{storageError ? uiI18n.t("yourBrowserCannotSaveTheLocalDraftSaveIt", { ns: "chapterEditor" }) : hasExternalChange ? uiI18n.t("aNewerSavedVersionIsAvailableYourDraftHas", { ns: "chapterEditor" }) : uiI18n.t("yourUnsavedManuscriptDraftHasBeenRestored", { ns: "chapterEditor" })}</span>
+          {hasExternalChange ? <Button size="sm" variant="outline" className="h-7 text-xs" onClick={draft.loadSavedVersion}>{uiI18n.t("loadTheNewerSavedVersion", { ns: "chapterEditor" })}</Button> : null}
+        </div>
       ) : null}
-      <WorkspaceColumns layoutId="chapter-editor" className="grid min-h-0 flex-1 gap-4 overflow-y-auto xl:overflow-hidden xl:workspace-split"
-        left={effectiveLayout === "standard" ? { label: t("resizeChapterInformation"), initial: leftCollapsed ? "44px" : "320px", min: leftCollapsed ? 44 : 176, collapsed: leftCollapsed } : undefined}
-        right={effectiveLayout !== "immersive" ? { label: t("resizeRevisionPanel"), initial: rightCollapsed ? "44px" : effectiveLayout === "wide" ? "384px" : "400px", min: rightCollapsed ? 44 : 224, collapsed: rightCollapsed } : undefined}>
+
+      <WorkspaceColumns layoutId="chapter-editor" className="grid min-h-0 flex-1 overflow-y-auto xl:overflow-hidden xl:workspace-split"
+        left={effectiveLayout === "standard" ? { label: t("resizeChapterInformation"), initial: leftCollapsed ? "44px" : "292px", min: leftCollapsed ? 44 : 210, collapsed: leftCollapsed } : undefined}
+        right={effectiveLayout !== "immersive" ? { label: t("resizeRevisionPanel"), initial: rightCollapsed ? "44px" : effectiveLayout === "wide" ? "380px" : "392px", min: rightCollapsed ? 44 : 260, collapsed: rightCollapsed } : undefined}>
         {effectiveLayout === "standard" && panelsCollapsed.left ? (
         <div className="order-1 flex min-h-0 flex-col items-center gap-2 py-2 xl:order-none">
           <Button size="icon" variant="ghost" className="h-8 w-8" title={uiI18n.t("expandLeftSidebar", {ns: "chapterEditor"})} onClick={() => setPanelsCollapsed((current) => ({ ...current, left: false }))}>
@@ -1064,11 +1271,76 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
             diagnosticsDisabled={isBusy || session.status !== "idle"}
             onCollapse={() => setPanelsCollapsed((current) => ({ ...current, left: true }))}
             qualityNotice={qualityNotice}
+            showHeaderActions={false}
           />
         </div>
         ) : null}
 
-        <div className={`relative order-3 min-h-0 overflow-hidden xl:order-none ${effectiveLayout === "immersive" ? "mx-auto w-full max-w-[880px]" : ""}`}>
+        <div className={`relative order-3 flex min-h-0 flex-col overflow-hidden border-x border-border/40 bg-background xl:order-none ${effectiveLayout === "immersive" ? "mx-auto w-full max-w-[56rem] border-x-0" : ""}`}>
+          {props.initialImpact ? (
+            <div className="shrink-0 px-4 pt-3">
+              <div role="status" className="mx-auto flex max-w-[50rem] flex-col gap-1 rounded-lg border-l-2 border-primary/70 bg-primary/5 px-3.5 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-medium text-foreground">
+                    {props.initialImpact.source === "book_edit" ? t("reviewBookEditImpact") : t("reviewCharacterImpact")}
+                  </span>
+                  <span className="text-muted-foreground">{t("impactParagraph", { paragraph: props.initialImpact.paragraph })}</span>
+                  {props.initialImpact.queueRemaining && props.initialImpact.queueRemaining > 1 ? (
+                    <span className="text-muted-foreground">
+                      {t("impactQueueRemaining", { count: props.initialImpact.queueRemaining })}
+                    </span>
+                  ) : null}
+                </div>
+                {props.initialImpact.reason ? (
+                  <p className="line-clamp-2 leading-5 text-muted-foreground">{props.initialImpact.reason}</p>
+                ) : null}
+              </div>
+            </div>
+          ) : showRevisionFocusBanner && props.initialRevisionFocus ? (
+            <div className="shrink-0 px-4 pt-3">
+              <div role="status" className="mx-auto flex max-w-[50rem] items-start justify-between gap-3 rounded-lg border-l-2 border-primary/70 bg-primary/5 px-3.5 py-2.5 text-xs">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-foreground">{props.initialRevisionFocus.title}</span>
+                    {activeRevisionFocusParagraph ? (
+                      <span className="text-muted-foreground">
+                        {t("impactParagraph", { paragraph: activeRevisionFocusParagraph })}
+                      </span>
+                    ) : null}
+                  </div>
+                  {props.initialRevisionFocus.detail ? (
+                    <p className="line-clamp-2 leading-5 text-muted-foreground">{props.initialRevisionFocus.detail}</p>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {props.initialRevisionFocus.instruction.trim() && selection && session.status === "idle" ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 border-primary/40 bg-background px-2.5 text-xs text-primary hover:bg-primary/10"
+                      disabled={isBusy || isChapterLocked}
+                      onClick={() => runRevision("freeform", "selection", {
+                        instruction: revisionInstruction.trim() || props.initialRevisionFocus!.instruction.trim(),
+                        selectionOverride: selection,
+                      })}
+                    >
+                      {uiI18n.t("batchStageSummary.editorRunQuickRewrite", { ns: "directorNext" })}
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7 text-muted-foreground"
+                    aria-label={uiI18n.t("closeDialog", { ns: "chapterEditor" })}
+                    onClick={() => setDismissedRevisionFocusKey(props.initialRevisionFocus!.key)}
+                  >
+                    <X className="size-3.5" aria-hidden="true" />
+                  </Button>
+                </div>
+              </div>
+            </div>
+          ) : null}
           <ChapterTextEditor
             value={contentDraft}
             documentKey={chapter.id}
@@ -1080,10 +1352,12 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
             ghostSuspended={isBusy || session.status !== "idle"}
             layoutMode={layoutMode}
             onLayoutModeChange={setLayoutMode}
-            headerExtra={effectiveLayout === "standard" ? props.headerExtra : undefined}
-            diagnosticRanges={(workspace?.diagnosticCards ?? [])
-              .map((card) => card.anchorRange)
-              .filter((range): range is { from: number; to: number } => Boolean(range))}
+            diagnosticRanges={[
+              ...(workspace?.diagnosticCards ?? [])
+                .map((card) => card.anchorRange)
+                .filter((range): range is { from: number; to: number } => Boolean(range)),
+              ...(!focusedReviewStale ? (focusedReviewResult?.locations ?? []).flatMap((location) => location.candidateRanges) : []),
+            ]}
             readOnly={isChapterLocked || session.status !== "idle"}
             onChange={(next) => {
               draft.setContentDraft(next);
@@ -1096,6 +1370,7 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
                 setFocusRequestKey(0);
                 setCursorOffset(null);
                 setSelectedDiagnosticId(null);
+                clearFocusedReviewFocus();
               }
             }}
             onCursorChange={(offset) => {
@@ -1105,16 +1380,13 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
                 setFocusRequestKey(0);
                 setSelection(null);
                 setSelectedDiagnosticId(null);
+                clearFocusedReviewFocus();
               }
             }}
             preview={previewPayload}
             focusRequestKey={focusRequestKey}
-            focusSource={selection ? "selection" : "diagnostic"}
-            focusRange={session.status === "idle"
-              ? selection
-                ? { from: selection.from, to: selection.to }
-                : selectedDiagnosticCard?.anchorRange ?? null
-              : null}
+            focusSource={editorFocus.focusSource}
+            focusRange={editorFocus.focusRange}
           />
         </div>
 
@@ -1144,6 +1416,15 @@ export default function ChapterEditorShell(props: ChapterEditorShellProps) {
               onRemoveFeedbackPair={(aiPattern) => removeFeedbackMutation.mutate(aiPattern)}
               onToggleIssueTag={(tag) => setSelectedIssueTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]))}
               onRecordHumanFeedback={handleRecordSelectionFeedback}
+              focusedReviewInstruction={focusedReviewInstruction}
+              onFocusedReviewInstructionChange={setFocusedReviewInstruction}
+              onRunFocusedReview={handleRunFocusedReview}
+              focusedReviewResult={focusedReviewResult}
+              focusedReviewError={focusedReviewError}
+              focusedReviewStale={focusedReviewStale}
+              isFocusedReviewing={reviewMutation.isPending}
+              onUseFocusedReviewSuggestion={handleUseFocusedReviewSuggestion}
+              onLocateFocusedReviewIssue={handleLocateFocusedReviewIssue}
               session={session}
               activeCandidate={activeCandidate}
               diffChanges={review.changes}

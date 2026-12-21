@@ -27,6 +27,8 @@ function harness({ generateCarryover = async input => ({ status: "ready", contra
   });
   const { launchBookFromOpeningSession } = loadRuntimeSource("../../../app/director/bookOpeningAgent/launch.ts", {
     "@ai-novel/shared/types/novelDirector": require("@ai-novel/shared/types/novelDirector"),
+    "@ai-novel/shared/types/chapterLengthControl": require("@ai-novel/shared/types/chapterLengthControl"),
+    "@ai-novel/shared/types/writingLanguageDefaults": require("@ai-novel/shared/types/writingLanguageDefaults"),
     "../../../middleware/errorHandler": errors,
     "../../../services/novel/director/reference": { creativeCarryoverContractService: {
       generate: async input => { generationInputs.push(input); return generateCarryover(input); },
@@ -36,6 +38,16 @@ function harness({ generateCarryover = async input => ({ status: "ready", contra
     },
     "./reference": reference,
     "./brief": { isOpeningBriefLaunchable },
+    "./trial": {
+      formatTrialPreferenceForLaunch: () => ({ styleToneTags: [], ideaGuidanceLine: "" }),
+      listOpeningTrialScenes: async () => ({ trialScenes: [], adoptedTrialPreference: null }),
+      toTrialPreference: value => value,
+    },
+    "../bookGoal": {
+      buildFallbackBookGoalFromStatement: () => null,
+      buildOpeningBriefBookGoalContext: () => "",
+      organizeBookGoalFromInput: async () => null,
+    },
     "../newBook": { launchNewDirectorBook: async request => {
       launched.push(request);
       return { novel: { id: "new-book", title: request.title }, workflowTaskId: "run" };
@@ -193,7 +205,9 @@ test("the real conversation stream finishes only after a delayed brief commit or
       "../../../services/settings/LLMSelectionSettingsService": {getLLMSelectionSettings: async () => ({provider: "deepseek", model: "test"})},
       "../../../services/novel/NovelReferenceService": {},
       "./brief": {...brief, loadOpeningCatalog: async () => ({genres: [], storyModes: []})}, "./launch": {},
+      "../bookGoal": { buildOpeningBriefBookGoalContext: () => "", suggestBookEndingOptionsFromContext: async () => ({ options: [], note: null }) },
       "./reference": {resolveOpeningReferenceBrief: async value => ({brief: value, binding: null})},
+      "./trial": { listOpeningTrialScenes: async () => ({ trialScenes: [], adoptedTrialPreference: null }) },
     });
     const service = new BookOpeningAgentService(db);
     const receipt = await service.sendMessage("session", {requestId: "turn", requestText: "一个修表匠的故事"});
@@ -275,12 +289,14 @@ test("relaxed over-length model output completes and persists a clamped brief in
     },
     "./brief": { ...brief, loadOpeningCatalog: async () => ({ genres: [], storyModes: [] }) },
     "./launch": {},
+    "../bookGoal": { buildOpeningBriefBookGoalContext: () => "", suggestBookEndingOptionsFromContext: async () => ({ options: [], note: null }) },
     "./reference": {
       resolveOpeningReferenceBrief: async value => ({
         brief: value,
         binding: { analysisId: "ref-A", title: "示例参考书", closenessMode: "same_genre_skeleton" },
       }),
     },
+    "./trial": { listOpeningTrialScenes: async () => ({ trialScenes: [], adoptedTrialPreference: null }) },
   });
 
   const service = new BookOpeningAgentService(db);

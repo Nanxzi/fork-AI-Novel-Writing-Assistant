@@ -53,6 +53,45 @@ export interface DesktopDataImportResult {
   sourcePath?: string;
 }
 
+export interface DesktopDataBackupSnapshot {
+  appDataDir: string;
+  databasePath: string;
+  databaseExists: boolean;
+  databaseBytes: number;
+  novelCount: number;
+  outlineCount: number;
+  imageFileCount: number;
+  imageBytes: number;
+  dataStorageFileCount: number;
+  backupDirectory: string;
+}
+
+export interface DesktopDataBackupExportResult {
+  cancelled: boolean;
+  filePath?: string;
+  archiveBytes?: number;
+  exportedAt?: string;
+  novelCount?: number;
+  outlineCount?: number;
+  imageFileCount?: number;
+  dataStorageFileCount?: number;
+}
+
+export interface DesktopDataBackupImportResult {
+  scheduled: boolean;
+  cancelled: boolean;
+  sourcePath?: string;
+}
+
+export interface DesktopLanAccessSnapshot {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  restartRequired: boolean;
+  url: string | null;
+  accessToken: string | null;
+}
+
 const DEFAULT_BOOTSTRAP_SNAPSHOT: DesktopBootstrapSnapshot = {
   state: "launching",
   stage: "launching",
@@ -126,6 +165,30 @@ export async function getDesktopDataImportSnapshot(): Promise<DesktopDataImportS
 
 export async function importDesktopLegacyDatabase(options?: { preferSuggested?: boolean }): Promise<DesktopDataImportResult | null> {
   return getDesktopBridge()?.importLegacyDatabase?.(options) ?? null;
+}
+
+export async function getDesktopDataBackupSnapshot(): Promise<DesktopDataBackupSnapshot | null> {
+  return getDesktopBridge()?.getDataBackupSnapshot?.() ?? null;
+}
+
+export async function exportDesktopDataBackup(): Promise<DesktopDataBackupExportResult | null> {
+  return getDesktopBridge()?.exportDataBackup?.() ?? null;
+}
+
+export async function importDesktopDataBackup(): Promise<DesktopDataBackupImportResult | null> {
+  return getDesktopBridge()?.importDataBackup?.() ?? null;
+}
+
+export async function openDesktopDataBackupDirectory(): Promise<void> {
+  await getDesktopBridge()?.openDataBackupDirectory?.();
+}
+
+export async function getDesktopLanAccessSnapshot(): Promise<DesktopLanAccessSnapshot | null> {
+  return getDesktopBridge()?.getLanAccessSnapshot?.() ?? null;
+}
+
+export async function setDesktopLanAccessEnabled(enabled: boolean): Promise<DesktopLanAccessSnapshot | null> {
+  return getDesktopBridge()?.setLanAccessEnabled?.(enabled) ?? null;
 }
 
 export function useDesktopBootstrap(): DesktopBootstrapSnapshot {

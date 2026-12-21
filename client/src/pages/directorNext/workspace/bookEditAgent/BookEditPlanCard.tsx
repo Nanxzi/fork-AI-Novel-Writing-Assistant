@@ -1,16 +1,64 @@
-import { useMemo, useState } from "react";
-import { AlertTriangle, BookOpen, Check, ChevronDown, ChevronRight, Clock, Compass, ExternalLink, FileEdit, Pause, Play, UserPen } from "lucide-react";
+import { memo, useMemo, useState } from "react";
+import { AlertTriangle, BookOpen, Check, ChevronDown, ChevronRight, Clock, Compass, ExternalLink, FileEdit, Link2, Pause, Play, ShieldCheck, UserPen } from "lucide-react";
 import type {
   BookEditOperation,
   BookEditPlan,
+  BookEditRecommendedAction,
+  BookEditScopeClass,
   BookEditSuggestedAction,
   BookEditWrittenChapterImpact,
 } from "@ai-novel/shared/types/director/bookEditAgent";
 import { i18n as uiI18n, useTranslation as useUiTranslation } from "@/i18n";
 import { Button } from "@/components/ui/button";
+import { castRoleLabel, genderLabel } from "@/pages/novels/components/characterWorkspace/presentation/labels.ts";
+import type { CharacterCastRole, CharacterGender } from "@ai-novel/shared/types/novel";
+
+function formatCharacterFieldPreviewValue(field: string, value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (field === "castRole") return castRoleLabel(trimmed as CharacterCastRole);
+  if (field === "gender") return genderLabel(trimmed as CharacterGender);
+  return value;
+}
+
+function scopeClassLabel(scopeClass: BookEditScopeClass): string {
+  switch (scopeClass) {
+    case "author_explicit":
+      return uiI18n.t("yourRequest", { ns: "interaction" });
+    case "ai_provisional":
+      return uiI18n.t("aiSuggestion", { ns: "interaction" });
+    case "opening_local":
+      return uiI18n.t("openingLocal", { ns: "interaction" });
+    case "book_boundary":
+      return uiI18n.t("bookBoundary", { ns: "interaction" });
+  }
+}
+
+function recommendedActionLabel(action: BookEditRecommendedAction): string {
+  switch (action) {
+    case "apply":
+      return uiI18n.t("recommendedAction", { ns: "interaction" });
+    case "optional":
+      return uiI18n.t("optional", { ns: "interaction" });
+    case "preserve":
+      return uiI18n.t("keepUnchanged", { ns: "interaction" });
+    case "review_prose":
+      return uiI18n.t("reviewProse", { ns: "interaction" });
+  }
+}
 
 function operationHeading(op: BookEditOperation): { badge: string; title: string } {
   switch (op.targetType) {
+    case "book_goal":
+      return {
+        badge: uiI18n.t("bookEditBadgeBookGoal", { ns: "directorNext" }),
+        title: op.label,
+      };
+    case "book_roadmap":
+      return {
+        badge: uiI18n.t("bookEditBadgeBookRoadmap", { ns: "directorNext" }),
+        title: uiI18n.t("bookEditRoadmapHeading", { ns: "directorNext" }),
+      };
     case "book_contract":
       return {
         badge: uiI18n.t("bookEditBadgeContract", { ns: "directorNext" }),
@@ -108,12 +156,13 @@ function operationHeading(op: BookEditOperation): { badge: string; title: string
   }
 }
 
-export function BookEditPlanCard({
+export const BookEditPlanCard = memo(function BookEditPlanCard({
   turnId,
   plan,
   editBlockedReason,
   replanPlanId,
   restrictToReplan,
+  defaultCollapsedWhenApplied = false,
   applying,
   preparingProseReview,
   runningSuggestedAction,
@@ -128,40 +177,95 @@ export function BookEditPlanCard({
   editBlockedReason: string | null;
   replanPlanId?: string;
   restrictToReplan?: boolean;
+  defaultCollapsedWhenApplied?: boolean;
   applying: boolean;
   preparingProseReview?: boolean;
   runningSuggestedAction?: boolean;
-  onApply: (turnId: string, operationIds: string[], mode: "immediate" | "queue_if_busy") => void;
+  onApply: (
+    turnId: string,
+    operationIds: string[],
+    mode: "immediate" | "queue_if_busy",
+    allowMissingDependencies?: boolean,
+  ) => void;
   onInspectChapter?: (chapterId: string) => void;
   onStartProseReview?: (impacts: BookEditWrittenChapterImpact[]) => void;
   onRunSuggestedAction?: (action: BookEditSuggestedAction) => void;
   canUseSuggestedAction?: (action: BookEditSuggestedAction) => boolean;
 }) {
-  useUiTranslation("directorNext");
+  useUiTranslation(["directorNext", "interaction", "novelCharacterWorkspace"]);
   const appliedSet = useMemo(() => new Set(plan.appliedOperationIds), [plan.appliedOperationIds]);
   const operations = restrictToReplan && replanPlanId
     ? plan.operations.filter(op => op.targetType === "chapter_plan" && op.planId === replanPlanId)
     : plan.operations;
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(plan.operations.filter(op => !appliedSet.has(op.id)).map(op => op.id)),
+  const recommendedSelectableIds = useMemo(
+    () => operations
+      .filter(op => !appliedSet.has(op.id) && (!op.recommendedAction || op.recommendedAction === "apply"))
+      .map(op => op.id),
+    [operations, appliedSet],
   );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(
+    () => new Set(recommendedSelectableIds),
+  );
+  const [confirmedGapSignature, setConfirmedGapSignature] = useState<string | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
 
   const inspectedSources = plan.inspectedSources ?? [];
+  const preservedSummary = plan.preservedSummary ?? [];
   const suggestedActions = (plan.suggestedActions ?? []).filter(action => canUseSuggestedAction?.(action) ?? true);
   const hasOperations = operations.length > 0;
   const hasImpacts = plan.writtenChapterImpacts.length > 0;
   const hasSources = inspectedSources.length > 0;
+  const hasPreserved = preservedSummary.length > 0;
   const hasSuggestedActions = suggestedActions.length > 0;
-  if (!hasOperations && !hasImpacts && !hasSources && !hasSuggestedActions) return null;
-
   const selectableOps = operations.filter(op => !appliedSet.has(op.id));
+  const canDefaultCollapse = Boolean(
+    defaultCollapsedWhenApplied
+    && hasOperations
+    && selectableOps.length === 0
+    && !hasImpacts
+    && !hasSuggestedActions,
+  );
+  const [appliedCardExpanded, setAppliedCardExpanded] = useState(false);
+  const isGuidedProsePrimary = hasImpacts && (
+    !hasOperations
+    || operations.every(op => op.targetType === "steering_directive")
+    || selectableOps.length === 0
+  );
   const checkedOps = selectableOps.filter(op => selectedIds.has(op.id));
+  const opById = useMemo(() => new Map(operations.map(op => [op.id, op])), [operations]);
+  const selectionDependencyGaps = useMemo(() => {
+    const gaps: Array<{ op: BookEditOperation; missingOps: BookEditOperation[] }> = [];
+    for (const op of checkedOps) {
+      const missingOps = (op.dependsOn ?? [])
+        .filter(depId => !appliedSet.has(depId) && !selectedIds.has(depId))
+        .map(depId => opById.get(depId))
+        .filter((item): item is BookEditOperation => Boolean(item));
+      if (missingOps.length > 0) {
+        gaps.push({ op, missingOps });
+      }
+    }
+    return gaps;
+  }, [checkedOps, appliedSet, selectedIds, opById]);
+  const currentGapSignature = useMemo(() => {
+    if (selectionDependencyGaps.length === 0) return "";
+    return selectionDependencyGaps
+      .map(({ op, missingOps }) => `${op.id}:${missingOps.map(m => m.id).sort().join(",")}`)
+      .sort()
+      .join("|");
+  }, [selectionDependencyGaps]);
+  if (!hasOperations && !hasImpacts && !hasSources && !hasSuggestedActions && !hasPreserved) return null;
+  const confirmMissingDeps = Boolean(currentGapSignature) && confirmedGapSignature === currentGapSignature;
   const hasBlockedStructuralSelection = Boolean(editBlockedReason) && checkedOps.some(op =>
     op.targetType !== "steering_directive" && (op.targetType !== "chapter_plan" || op.planId !== replanPlanId),
   );
 
+  function replaceSelection(next: Set<string>) {
+    setConfirmedGapSignature(null);
+    setSelectedIds(next);
+  }
+
   function toggleOp(id: string) {
+    setConfirmedGapSignature(null);
     setSelectedIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -170,8 +274,57 @@ export function BookEditPlanCard({
     });
   }
 
+  function includeMissingDependencies() {
+    setConfirmedGapSignature(null);
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      for (const gap of selectionDependencyGaps) {
+        for (const dep of gap.missingOps) {
+          next.add(dep.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  if (canDefaultCollapse && !appliedCardExpanded) {
+    return (
+      <div className="mt-2.5">
+        <button
+          type="button"
+          onClick={() => setAppliedCardExpanded(true)}
+          className="flex w-full items-center justify-between gap-2 rounded-lg bg-muted/35 px-3.5 py-2 text-left text-xs transition-colors hover:bg-muted/55"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+              <Check className="size-3" aria-hidden="true" />
+              {uiI18n.t("bookEditAppliedPlanCollapsedSummary", { ns: "directorNext", count: operations.length })}
+            </span>
+            <span className="truncate text-muted-foreground">{plan.summary}</span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-muted-foreground">
+            {uiI18n.t("bookEditExpandPlanDetails", { ns: "directorNext" })}
+            <ChevronRight className="size-3.5" aria-hidden="true" />
+          </span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="mt-3 space-y-3">
+      {canDefaultCollapse ? (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => setAppliedCardExpanded(false)}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+          >
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+            {uiI18n.t("bookEditCollapsePlanDetails", { ns: "directorNext" })}
+          </button>
+        </div>
+      ) : null}
       {hasSources ? (
         <section className="rounded-lg bg-muted/30 px-3.5 py-2 text-xs">
           <button
@@ -209,19 +362,67 @@ export function BookEditPlanCard({
         </section>
       ) : null}
 
+      {hasPreserved ? (
+        <section className="space-y-2 rounded-lg bg-emerald-500/[0.06] px-4 py-3 text-xs">
+          <div className="flex items-center gap-1.5 font-medium text-emerald-900 dark:text-emerald-200">
+            <ShieldCheck className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <span>{uiI18n.t("keptInPlan", { ns: "interaction" })}</span>
+          </div>
+          <ul className="space-y-1.5 text-muted-foreground">
+            {preservedSummary.map((entry, idx) => (
+              <li key={`${entry.scope}-${idx}`} className="leading-5">
+                <span className="font-medium text-foreground">{entry.scope}：</span>
+                <span>{entry.items.join(uiI18n.t("separator", { ns: "interaction" }))}</span>
+                {entry.basis ? <span className="ml-1 text-[11px] opacity-80">（{entry.basis}）</span> : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       {hasOperations ? (
         <section className="space-y-3 rounded-lg bg-muted/35 px-4 py-3.5 text-[13px]">
-          <div className="flex items-start justify-between gap-3 border-b border-border/50 pb-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/50 pb-2.5">
             <div className="flex min-w-0 items-start gap-2 font-medium leading-5 text-foreground">
               <Compass className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
               <span>{plan.summary}</span>
             </div>
-            {plan.status === "applied" ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                <Check className="size-3 shrink-0" aria-hidden="true" />
-                {uiI18n.t("bookEditPlanApplied", { ns: "directorNext" })}
-              </span>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {selectableOps.length > 1 ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={() => replaceSelection(new Set(recommendedSelectableIds))}
+                    className="rounded-md px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10"
+                  >
+                    {uiI18n.t("chooseRecommended", { ns: "interaction" })}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={() => replaceSelection(new Set(selectableOps.map(op => op.id)))}
+                    className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-background/70 hover:text-foreground"
+                  >
+                    {uiI18n.t("selectAll", { ns: "interaction" })}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={applying}
+                    onClick={() => replaceSelection(new Set())}
+                    className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-background/70 hover:text-foreground"
+                  >
+                    {uiI18n.t("clear", { ns: "interaction" })}
+                  </button>
+                </>
+              ) : null}
+              {plan.status === "applied" ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  <Check className="size-3 shrink-0" aria-hidden="true" />
+                  {uiI18n.t("bookEditPlanApplied", { ns: "directorNext" })}
+                </span>
+              ) : null}
+            </div>
           </div>
 
           <ul className="divide-y divide-border/45">
@@ -245,6 +446,24 @@ export function BookEditPlanCard({
                           {heading.badge}
                         </span>
                         <span className="font-medium text-foreground">{heading.title}</span>
+                        {op.scopeClass ? (
+                          <span className="rounded bg-background/80 px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                            {scopeClassLabel(op.scopeClass)}
+                          </span>
+                        ) : null}
+                        {op.recommendedAction && !isApplied ? (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[11px] ${
+                              op.recommendedAction === "apply"
+                                ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : op.recommendedAction === "preserve"
+                                  ? "bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                  : "bg-background/80 text-muted-foreground"
+                            }`}
+                          >
+                            {recommendedActionLabel(op.recommendedAction)}
+                          </span>
+                        ) : null}
                         {isApplied ? (
                           <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                             · {uiI18n.t("bookEditOpApplied", { ns: "directorNext" })}
@@ -252,7 +471,64 @@ export function BookEditPlanCard({
                         ) : null}
                       </div>
 
-                      {op.targetType === "steering_directive" ? (
+                      {op.targetType === "book_goal" ? (
+                        <div className="space-y-1.5 rounded-md bg-background/80 px-3 py-2 text-[12.5px] leading-5">
+                          {op.before ? (
+                            <p className="whitespace-pre-wrap text-muted-foreground line-through decoration-muted-foreground/50">
+                              {op.before}
+                            </p>
+                          ) : null}
+                          <div className="flex flex-wrap items-center gap-2 text-foreground">
+                            <p className="whitespace-pre-wrap">
+                              {op.after || uiI18n.t("bookOverview.bookGoalSource_open", { ns: "directorNext" })}
+                            </p>
+                            {op.source ? (
+                              <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                {uiI18n.t(`bookOverview.bookGoalSource_${op.source}`, { ns: "directorNext" })}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : op.targetType === "book_roadmap" ? (
+                        <div className="space-y-2 rounded-md bg-background/80 px-3 py-2.5 text-[12.5px] leading-5">
+                          {op.before ? (
+                            <p className="whitespace-pre-wrap text-xs text-muted-foreground line-through decoration-muted-foreground/50">
+                              {op.before}
+                            </p>
+                          ) : null}
+                          {op.bookBounds ? (
+                            <p className="text-foreground">
+                              <span className="text-muted-foreground">{uiI18n.t("bookEditRoadmapBounds", { ns: "directorNext" })}</span>
+                              {op.bookBounds}
+                            </p>
+                          ) : null}
+                          {op.stages && op.stages.length > 0 ? (
+                            <div className="space-y-1">
+                              <p className="text-xs font-medium text-muted-foreground">
+                                {uiI18n.t("bookEditRoadmapStagesHeading", { ns: "directorNext" })}
+                              </p>
+                              <ol className="space-y-1.5 text-foreground">
+                                {op.stages.map((stage, idx) => (
+                                  <li key={`${op.id}-stage-${stage.stageId ?? idx}`} className="space-y-0.5">
+                                    <p className="font-medium">
+                                      {idx + 1}. {stage.name}
+                                      {stage.stageScope ? (
+                                        <span className="ml-1.5 font-normal text-muted-foreground">
+                                          {uiI18n.t("stageScope", { ns: "interaction", scope: stage.stageScope })}
+                                        </span>
+                                      ) : null}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                      {stage.changeFocus}
+                                      {stage.exitEvidence ? ` · ${stage.exitEvidence}` : ""}
+                                    </p>
+                                  </li>
+                                ))}
+                              </ol>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : op.targetType === "steering_directive" ? (
                         <p className="whitespace-pre-wrap rounded-md bg-background/80 px-3 py-2 text-[12.5px] leading-5 text-foreground">
                           {op.content}
                         </p>
@@ -275,6 +551,9 @@ export function BookEditPlanCard({
                         </div>
                       ) : op.targetType === "character_create" ? (
                         <div className="space-y-0.5 rounded-md bg-background/80 px-3 py-2 text-[12.5px] leading-5 text-foreground">
+                          {op.castRole ? <p><span className="text-muted-foreground">{uiI18n.t("bookEditFieldCastRole", { ns: "directorNext" })}</span>{castRoleLabel(op.castRole)}</p> : null}
+                          {op.gender ? <p><span className="text-muted-foreground">{uiI18n.t("bookEditFieldGender", { ns: "directorNext" })}</span>{genderLabel(op.gender)}</p> : null}
+                          {op.relationToProtagonist ? <p><span className="text-muted-foreground">{uiI18n.t("bookEditFieldRelationToProtagonist", { ns: "directorNext" })}</span>{op.relationToProtagonist}</p> : null}
                           {op.storyFunction ? <p><span className="text-muted-foreground">{uiI18n.t("bookEditFieldStoryFunction", { ns: "directorNext" })}</span>{op.storyFunction}</p> : null}
                           {op.personality ? <p className="whitespace-pre-wrap"><span className="text-muted-foreground">{uiI18n.t("bookEditFieldPersonality", { ns: "directorNext" })}</span>{op.personality}</p> : null}
                           {op.background ? <p className="whitespace-pre-wrap"><span className="text-muted-foreground">{uiI18n.t("bookEditFieldBackground", { ns: "directorNext" })}</span>{op.background}</p> : null}
@@ -387,21 +666,106 @@ export function BookEditPlanCard({
                         <div className="space-y-1.5 rounded-md bg-background/80 px-3 py-2 text-[12.5px] leading-5">
                           {"before" in op && op.before ? (
                             <p className="whitespace-pre-wrap text-muted-foreground line-through decoration-muted-foreground/50">
-                              {op.before}
+                              {op.targetType === "character" ? formatCharacterFieldPreviewValue(op.field, op.before) : op.before}
                             </p>
                           ) : null}
                           {"after" in op && op.after ? (
-                            <p className="whitespace-pre-wrap text-foreground">{op.after}</p>
+                            <p className="whitespace-pre-wrap text-foreground">
+                              {op.targetType === "character" ? formatCharacterFieldPreviewValue(op.field, op.after) : op.after}
+                            </p>
                           ) : null}
                         </div>
                       )}
                       <p className="text-xs leading-5 text-muted-foreground">{op.reason}</p>
+                      {op.impactBasis || (op.preservedItems && op.preservedItems.length > 0) || (op.dependsOn && op.dependsOn.length > 0) ? (
+                        <div className="space-y-1 text-[11.5px] leading-5 text-muted-foreground">
+                          {op.impactBasis ? (
+                            <p>
+                              <span className="font-medium text-foreground/80">{uiI18n.t("impactBasis", { ns: "interaction" })}</span>
+                              {op.impactBasis}
+                            </p>
+                          ) : null}
+                          {op.preservedItems && op.preservedItems.length > 0 ? (
+                            <p>
+                              <span className="font-medium text-foreground/80">{uiI18n.t("preserved", { ns: "interaction" })}</span>
+                              {op.preservedItems.join(uiI18n.t("separator", { ns: "interaction" }))}
+                            </p>
+                          ) : null}
+                          {op.dependsOn && op.dependsOn.length > 0 ? (
+                            <p className="flex flex-wrap items-center gap-1">
+                              <Link2 className="size-3 shrink-0" aria-hidden="true" />
+                              <span className="font-medium text-foreground/80">{uiI18n.t("depends", { ns: "interaction" })}</span>
+                              <span>
+                                {op.dependsOn
+                                  .map(depId => {
+                                    const dep = opById.get(depId);
+                                    return dep ? operationHeading(dep).title : depId;
+                                  })
+                                  .join(uiI18n.t("listSeparator", { ns: "interaction" }))}
+                              </span>
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   </label>
                 </li>
               );
             })}
           </ul>
+
+          {selectionDependencyGaps.length > 0 ? (
+            <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-950 dark:text-amber-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {uiI18n.t("missingDependencies", { ns: "interaction" })}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={includeMissingDependencies}
+                >
+                  {uiI18n.t("includeUpstream", { ns: "interaction" })}
+                </Button>
+              </div>
+              <ul className="space-y-1 text-[11.5px] leading-5">
+                {selectionDependencyGaps.map(({ op, missingOps }) => (
+                  <li key={op.id}>
+                    {uiI18n.t("dependencyNote", { ns: "interaction", title: operationHeading(op).title, items: missingOps.map(m => operationHeading(m).title).join(uiI18n.t("listSeparator", { ns: "interaction" })) })}
+                  </li>
+                ))}
+              </ul>
+              <label className="mt-1.5 flex items-center gap-2 border-t border-amber-500/20 pt-1.5 text-[11.5px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmMissingDeps}
+                  onChange={(event) => setConfirmedGapSignature(event.target.checked ? currentGapSignature : null)}
+                  className="rounded border-amber-500/50"
+                />
+                <span>
+                  {uiI18n.t("acknowledge", { ns: "interaction" })}
+                </span>
+              </label>
+            </div>
+          ) : null}
+
+          {plan.dependencyWarnings && plan.dependencyWarnings.length > 0 && selectionDependencyGaps.length === 0 ? (
+            <div className="space-y-1 rounded-lg bg-background/70 px-3 py-2 text-xs text-muted-foreground">
+              {plan.dependencyWarnings.map((warning, idx) => (
+                <p key={`${warning.operationId}-${idx}`} className="leading-5">
+                  <span className="font-medium text-foreground">
+                    {warning.status === "ready_after_partial_apply"
+                      ? (uiI18n.t("ready", { ns: "interaction" }))
+                      : (uiI18n.t("dependency", { ns: "interaction" }))}
+                  </span>
+                  {warning.message}
+                  {warning.suggestedFix ? ` ${warning.suggestedFix}` : ""}
+                </p>
+              ))}
+            </div>
+          ) : null}
 
           {selectableOps.length > 0 ? (
             <div className="space-y-2 border-t border-border/45 pt-3">
@@ -414,12 +778,17 @@ export function BookEditPlanCard({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={applying || checkedOps.length === 0}
+                  disabled={
+                    applying
+                    || checkedOps.length === 0
+                    || (selectionDependencyGaps.length > 0 && !confirmMissingDeps)
+                  }
                   onClick={() =>
                     onApply(
                       turnId,
                       checkedOps.map(op => op.id),
                       hasBlockedStructuralSelection ? "queue_if_busy" : "immediate",
+                      selectionDependencyGaps.length > 0 && confirmMissingDeps,
                     )
                   }
                 >
@@ -444,25 +813,42 @@ export function BookEditPlanCard({
             <div className="space-y-0.5">
               <div className="flex items-center gap-1.5 text-[13px] font-medium">
                 <AlertTriangle className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-                <span>{uiI18n.t("bookEditWrittenImpactTitle", { ns: "directorNext" })}</span>
+                <span>
+                  {uiI18n.t(
+                    isGuidedProsePrimary ? "bookEditWrittenProseRevisionTitle" : "bookEditWrittenImpactTitle",
+                    { ns: "directorNext" },
+                  )}
+                </span>
               </div>
               <p className="leading-5 text-amber-900/75 dark:text-amber-200/80">
-                {uiI18n.t("bookEditWrittenImpactDesc", { ns: "directorNext" })}
+                {uiI18n.t(
+                  isGuidedProsePrimary ? "bookEditWrittenProseRevisionDesc" : "bookEditWrittenImpactDesc",
+                  { ns: "directorNext" },
+                )}
               </p>
             </div>
             {onStartProseReview ? (
               <Button
                 type="button"
                 size="sm"
-                variant="outline"
+                variant={isGuidedProsePrimary ? "default" : "outline"}
                 disabled={Boolean(preparingProseReview)}
-                className="h-7 shrink-0 border-amber-500/40 bg-background/80 px-2.5 text-xs text-foreground hover:bg-amber-500/15"
+                className={
+                  isGuidedProsePrimary
+                    ? "h-8 shrink-0 px-3 text-xs"
+                    : "h-7 shrink-0 border-amber-500/40 bg-background/80 px-2.5 text-xs text-foreground hover:bg-amber-500/15"
+                }
                 onClick={() => onStartProseReview(plan.writtenChapterImpacts)}
               >
                 <FileEdit className="mr-1.5 size-3 shrink-0" aria-hidden="true" />
                 {preparingProseReview
                   ? uiI18n.t("bookEditPreparingProseReview", { ns: "directorNext" })
-                  : uiI18n.t("bookEditStartProseReview", { ns: "directorNext" })}
+                  : isGuidedProsePrimary
+                    ? uiI18n.t("bookEditStartGuidedRewrite", {
+                      ns: "directorNext",
+                      count: plan.writtenChapterImpacts.length,
+                    })
+                    : uiI18n.t("bookEditStartProseReview", { ns: "directorNext" })}
               </Button>
             ) : null}
           </div>
@@ -531,4 +917,4 @@ export function BookEditPlanCard({
       ) : null}
     </div>
   );
-}
+});

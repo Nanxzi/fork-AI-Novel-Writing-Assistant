@@ -13,7 +13,6 @@
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest"><strong>⬇ 下载桌面版</strong></a> ·
   <a href="https://demo.biznovelstudio.com"><strong>▶ 在线体验</strong></a> ·
   <a href="https://biznovelstudio.com"><strong>🌐 官网与文档</strong></a> ·
-  <a href="https://community.biznovelstudio.com"><strong>💬 论坛</strong></a> ·
   <a href="#快速开始"><strong>🚀 快速开始</strong></a> ·
   <a href="#源码运行">源码运行</a> ·
   <a href="https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/issues">问题反馈</a>
@@ -48,16 +47,21 @@
 
 ## 最新更新
 
-### 2026-12-13 · v0.9.4
+### 2026-12-21 · v0.9.6
+
+如果 v0.9.5 无法打开，请先退出后台运行的 Biz Novel Studio，再从 GitHub Releases 手动下载并安装 v0.9.6。
 
 #### 修复
 
-- 修复「AI 对话开书」在模型生成较长的参考承接方案、故事定位、核心设定或快捷回复选项时，因收尾校验超长导致整轮失败、方案丢失且反复重试持续消耗额度的问题：方案合并与保存前会按字段上限平滑收束并正常展示结果，同时引导参考承接方案保持简练。
-- 修复「AI 对话开书」单轮失败时仅显示笼统提示且在页面上重复显示两次的问题：真实失败原因会清晰记录并直接展示在当前轮次中，方便快速定位并调整重试。
+- 修复了桌面版 v0.9.5 启动后应用已在后台运行、主窗口却一直不显示的问题。
+
+#### 致谢
+
+- 感谢 @juhuakaipingagier 在 #489 中提供启动日志、定位原因并验证修复方法。
 
 [查看完整更新历史](docs/releases/release-notes.md) · [角色功能开发计划](docs/plans/character-system-upgrade-plan.md) · [查看已发布的桌面安装包](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-正式桌面版以 GitHub Release 的 **v0.9.4** 五平台安装包为准。新包发布前，可从 [GitHub Releases](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest) 下载当前正式版。`v0.9.3`、`v0.9.2`、`v0.9.1`、`v0.9.0`、`v0.8.14`、`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
+正式桌面版以 GitHub Release 的 **v0.9.6** 发布状态为准，五平台安装包以实际上传为准。`v0.9.4`、`v0.9.3`、`v0.9.2`、`v0.9.1`、`v0.9.0`、`v0.8.14`、`v0.8.13`、`v0.8.12`、`v0.8.11`、`v0.8.10`、`v0.8.9`、`v0.8.8`、`v0.8.7` 和 `v0.8.6` 均提供完整五平台安装包，`v0.8.5` 亦为完整五平台，`v0.8.4` 缺 Windows 包，`v0.8.3` 标签曾推送但打包失败、无安装包，`v0.8.2` 附注标签也不对应可下载版本。功能与致谢见[完整更新历史](docs/releases/release-notes.md)。开发版功能需要在源码环境中验证。
 
 ## 赞助与支持
 
@@ -386,6 +390,8 @@ Web 开发默认通过 Vite 的同源 `/api` 代理访问服务端，同机与�
 | `pnpm dev:site` | 预览公开介绍与文档站 |
 | `pnpm build` | 构建共享包、服务端和 Web 客户端 |
 | `pnpm typecheck` | 检查共享包、服务端、客户端和桌面端类型 |
+| `pnpm verify:delivery` | 与 PR 使用同一条命令，检查前后端关键契约并自动启动隔离服务验收 |
+| `pnpm test:e2e` | 构建后只跑 HTTP 端到端测试，不用手动启动服务或配置模型密钥 |
 | `pnpm test` | 运行服务端快速测试 |
 | `pnpm test:client` | 运行客户端测试 |
 | `pnpm check:docs-manifest` | 检查公开文档清单与阶段说明 |

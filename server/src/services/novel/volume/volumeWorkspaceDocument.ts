@@ -11,6 +11,7 @@ import type {
   VolumeStrategyVolume,
   VolumeUncertaintyMarker,
 } from "@ai-novel/shared/types/novel";
+import { extractVolumePeakFields } from "@ai-novel/shared/types/director/bookPeakMap";
 import {
   getVolumeBeatRoleLabel,
   resolveVolumeBeatSlotKey,
@@ -25,6 +26,41 @@ type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function extractVolumeWorkspaceUpdateInput(input: unknown): {
+  workspaceInput: unknown;
+  syncToChapterExecution: boolean;
+  syncDerivedOutline?: boolean;
+  expectedActiveVersionId?: string | null;
+  expectedVolumeContentDigest?: string | null;
+} {
+  if (!isRecord(input)) {
+    return {
+      workspaceInput: input,
+      syncToChapterExecution: false,
+    };
+  }
+  const {
+    syncToChapterExecution,
+    syncDerivedOutline,
+    expectedActiveVersionId,
+    expectedVolumeContentDigest,
+    ...workspaceInput
+  } = input;
+  return {
+    workspaceInput,
+    syncToChapterExecution: syncToChapterExecution === true,
+    ...("syncDerivedOutline" in input && typeof syncDerivedOutline === "boolean"
+      ? { syncDerivedOutline }
+      : {}),
+    ...("expectedActiveVersionId" in input
+      ? { expectedActiveVersionId: typeof expectedActiveVersionId === "string" ? expectedActiveVersionId : null }
+      : {}),
+    ...("expectedVolumeContentDigest" in input
+      ? { expectedVolumeContentDigest: typeof expectedVolumeContentDigest === "string" ? expectedVolumeContentDigest : null }
+      : {}),
+  };
 }
 
 function normalizeText(value: unknown): string | null {
@@ -139,6 +175,7 @@ function normalizeStrategyVolume(raw: unknown, index: number): VolumeStrategyVol
     coreReward: normalizeString(raw.coreReward, "待补全本卷读者回报。"),
     escalationFocus: normalizeString(raw.escalationFocus, "待补全本卷升级焦点。"),
     uncertaintyLevel,
+    ...extractVolumePeakFields(raw),
   };
 }
 

@@ -4,10 +4,22 @@ import type {
   VolumeCountGuidance,
   VolumePlan,
   VolumeStrategyPlan,
+  VolumeStrategyVolume,
 } from "@ai-novel/shared/types/novel";
-import { parseChapterScenePlan } from "@ai-novel/shared/types/chapterLengthControl";
+import {
+  BOOK_PEAK_TIER_DEFAULT_INTENSITY,
+  formatBookPeakTierLabel,
+} from "@ai-novel/shared/types/director/bookPeakMap";
+import {
+  parseChapterScenePlan,
+  resolveLengthBudgetContract,
+} from "@ai-novel/shared/types/chapterLengthControl";
 import { formatCreativeCarryoverForVolumePlanning } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type { StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
+import {
+  formatBookMechanicsSummary,
+  formatBookRoadmapSummary,
+} from "../../../../services/novel/storyMacro/storyMacroPlanSchema";
 import type {
   ChapterDetailMode,
   VolumeGenerationNovel,
@@ -131,7 +143,11 @@ export function buildCommonNovelContext(novel: VolumeGenerationNovel, stage: "vo
     : "first 30 chapter promise";
   const structureLine = completion?.mode === "compact_book"
     ? `compact book structure: three acts; target ${completion.targetChapterCount} chapters; closure required by chapter ${completion.endingRequiredBy}; up to ${completion.maxChapterCount} chapters may be used for closing.`
-    : "serial structure: staged continuation; preserve the next-stage reading pull.";
+    : "serial structure: staged continuation toward the whole-book goal; preserve the next-stage reading pull.";
+  const chapterLengthBudget = resolveLengthBudgetContract(novel.defaultChapterLength);
+  const chapterLengthLine = chapterLengthBudget
+    ? `default chapter length: ${chapterLengthBudget.targetWordCount} (acceptable range: ${chapterLengthBudget.softMinWordCount}-${chapterLengthBudget.softMaxWordCount})`
+    : "";
   return [
     `title: ${novel.title}`,
     `genre: ${novel.genre?.name ?? "unset"}`,
@@ -141,6 +157,7 @@ export function buildCommonNovelContext(novel: VolumeGenerationNovel, stage: "vo
     `selling point: ${compactText(novel.bookSellingPoint)}`,
     `${promiseLabel}: ${compactText(novel.first30ChapterPromise)}`,
     structureLine,
+    chapterLengthLine,
     `narrative pov: ${compactText(novel.narrativePov, "unset")}`,
     `pace preference: ${compactText(novel.pacePreference, "unset")}`,
     `emotion intensity: ${compactText(novel.emotionIntensity, "unset")}`,
@@ -226,6 +243,55 @@ export function buildSoftFutureVolumeSummary(
     .join("\n") || "none";
 }
 
+function formatVolumePeakLines(volume: VolumeStrategyVolume): string[] {
+  if (!volume.peakTier && volume.peakIntensity == null && !volume.peakClimaxEvent) {
+    return [];
+  }
+  const sourceTag = volume.peakSource === "user" ? "[author_locked]" : "[ai_suggested]";
+  const tierPart = volume.peakTier
+    ? `${formatBookPeakTierLabel(volume.peakTier, "zh-CN")} (${volume.peakTier})`
+    : "unset";
+  const intensityValue = volume.peakIntensity
+    ?? (volume.peakTier ? BOOK_PEAK_TIER_DEFAULT_INTENSITY[volume.peakTier] : null);
+  const intensityPart = intensityValue != null ? ` | intensity=${intensityValue}/10` : "";
+  const lines = [`peak tier ${sourceTag}: ${tierPart}${intensityPart}`];
+  if (volume.peakClimaxEvent?.trim()) {
+    lines.push(`peak climax event ${sourceTag}: ${compactText(volume.peakClimaxEvent)}`);
+  }
+  return lines;
+}
+
+export function buildTargetVolumePeakContext(
+  strategyPlan: VolumeStrategyPlan | null | undefined,
+  targetVolume: Pick<VolumePlan, "sortOrder">,
+): string {
+  const matched = strategyPlan?.volumes.find((item) => item.sortOrder === targetVolume.sortOrder);
+  if (!matched) {
+    return "";
+  }
+  const lines = formatVolumePeakLines(matched);
+  if (lines.length === 0) {
+    return "";
+  }
+  return `Volume peak position (whole-book peak/valley anchor):\n${lines.join("\n")}`;
+}
+
+export function buildAuthorLockedPeakAnchorsContext(
+  strategyPlan: VolumeStrategyPlan | null | undefined,
+): string {
+  const locked = (strategyPlan?.volumes ?? [])
+    .filter((item) => item.peakSource === "user" && (item.peakTier || item.peakClimaxEvent))
+    .slice()
+    .sort((left, right) => left.sortOrder - right.sortOrder);
+  if (locked.length === 0) {
+    return "";
+  }
+  return [
+    "Author-locked volume peak anchors (must preserve for matching volume orders):",
+    ...locked.map((item) => `volume ${item.sortOrder}: ${formatVolumePeakLines(item).join(" ; ")}`),
+  ].join("\n");
+}
+
 function buildStrategyVolumeCard(strategyPlan: VolumeStrategyPlan): string {
   return strategyPlan.volumes
     .map((volume) => [
@@ -235,6 +301,7 @@ function buildStrategyVolumeCard(strategyPlan: VolumeStrategyPlan): string {
       `core reward: ${volume.coreReward}`,
       `escalation focus: ${volume.escalationFocus}`,
       `uncertainty level: ${volume.uncertaintyLevel}`,
+      ...formatVolumePeakLines(volume),
     ].join("\n"))
     .join("\n\n");
 }
@@ -257,7 +324,22 @@ export function buildStrategyContext(strategyPlan: VolumeStrategyPlan | null): s
   ].join("\n\n");
 }
 
-export function buildStoryMacroContext(storyMacroPlan: StoryMacroPlan | null): string {
+/** Growth path, ending flavor and roadmap; whole-book prompts keep this as its own required block. */
+export function buildWholeBookDirectionContext(storyMacroPlan: StoryMacroPlan | null): string {
+  if (!storyMacroPlan) {
+    return "";
+  }
+  return [
+    storyMacroPlan.decomposition?.growth_path ? `growth path: ${storyMacroPlan.decomposition.growth_path}` : "",
+    storyMacroPlan.decomposition?.ending_flavor ? `ending flavor: ${storyMacroPlan.decomposition.ending_flavor}` : "",
+    formatBookRoadmapSummary(storyMacroPlan.constraintEngine?.roadmap),
+  ].filter(Boolean).join("\n");
+}
+
+export function buildStoryMacroContext(
+  storyMacroPlan: StoryMacroPlan | null,
+  options: { omitWholeBookDirection?: boolean } = {},
+): string {
   if (!storyMacroPlan) {
     return [
       "none",
@@ -265,14 +347,17 @@ export function buildStoryMacroContext(storyMacroPlan: StoryMacroPlan | null): s
       "uncertainty rule: add uncertainty markers for macro-level selling point, conflict escalation, progression loop, and payoff mapping.",
     ].join("\n");
   }
+  const withDirection = !options.omitWholeBookDirection;
   return [
     storyMacroPlan.decomposition?.selling_point ? `selling point: ${storyMacroPlan.decomposition.selling_point}` : "",
     storyMacroPlan.decomposition?.core_conflict ? `core conflict: ${storyMacroPlan.decomposition.core_conflict}` : "",
     storyMacroPlan.decomposition?.main_hook ? `main hook: ${storyMacroPlan.decomposition.main_hook}` : "",
     storyMacroPlan.decomposition?.progression_loop ? `progression loop: ${storyMacroPlan.decomposition.progression_loop}` : "",
-    storyMacroPlan.decomposition?.growth_path ? `growth path: ${storyMacroPlan.decomposition.growth_path}` : "",
-    storyMacroPlan.decomposition?.ending_flavor ? `ending flavor: ${storyMacroPlan.decomposition.ending_flavor}` : "",
+    withDirection && storyMacroPlan.decomposition?.growth_path ? `growth path: ${storyMacroPlan.decomposition.growth_path}` : "",
+    withDirection && storyMacroPlan.decomposition?.ending_flavor ? `ending flavor: ${storyMacroPlan.decomposition.ending_flavor}` : "",
     storyMacroPlan.constraints.length > 0 ? `constraints: ${storyMacroPlan.constraints.join(" | ")}` : "",
+    formatBookMechanicsSummary(storyMacroPlan.constraintEngine?.mechanics),
+    withDirection ? formatBookRoadmapSummary(storyMacroPlan.constraintEngine?.roadmap) : "",
   ].filter(Boolean).join("\n");
 }
 
@@ -482,10 +567,31 @@ export function buildRecentChapterExecutionContext(
   }).join("\n\n");
 }
 
+function formatChapterTargetWordCountLine(
+  chapterTargetWordCount: number | null | undefined,
+  bookDefaultChapterLength?: number | null,
+): string {
+  const effectiveTarget = typeof chapterTargetWordCount === "number" && chapterTargetWordCount > 0
+    ? chapterTargetWordCount
+    : typeof bookDefaultChapterLength === "number" && bookDefaultChapterLength > 0
+      ? bookDefaultChapterLength
+      : null;
+  const budget = resolveLengthBudgetContract(effectiveTarget);
+  if (!budget) {
+    return "target word count: none";
+  }
+  const sourceTag = typeof chapterTargetWordCount === "number" && chapterTargetWordCount > 0
+    ? "chapter target"
+    : "book default";
+  return `target word count: ${budget.targetWordCount} (${sourceTag}; acceptable range: ${budget.softMinWordCount}-${budget.softMaxWordCount})`;
+}
+
 export function buildChapterDetailDraft(
   chapter: VolumePlan["chapters"][number],
   detailMode: ChapterDetailMode,
+  bookDefaultChapterLength?: number | null,
 ): string {
+  const targetWordCountLine = formatChapterTargetWordCountLine(chapter.targetWordCount, bookDefaultChapterLength);
   if (detailMode === "purpose") {
     return `current purpose draft: ${chapter.purpose?.trim() || "none"}`;
   }
@@ -496,7 +602,7 @@ export function buildChapterDetailDraft(
       `next chapter entry state: ${chapter.nextChapterEntryState?.trim() || "none"}`,
       `conflict level: ${typeof chapter.conflictLevel === "number" ? chapter.conflictLevel : "none"}`,
       `reveal level: ${typeof chapter.revealLevel === "number" ? chapter.revealLevel : "none"}`,
-      `target word count: ${typeof chapter.targetWordCount === "number" ? chapter.targetWordCount : "none"}`,
+      targetWordCountLine,
       `must avoid: ${chapter.mustAvoid?.trim() || "none"}`,
       `payoff refs: ${chapter.payoffRefs.join(" | ") || "none"}`,
     ].join("\n");
@@ -510,7 +616,7 @@ export function buildChapterDetailDraft(
     `next chapter entry state: ${chapter.nextChapterEntryState?.trim() || "none"}`,
     `conflict level: ${typeof chapter.conflictLevel === "number" ? chapter.conflictLevel : "none"}`,
     `reveal level: ${typeof chapter.revealLevel === "number" ? chapter.revealLevel : "none"}`,
-    `target word count: ${typeof chapter.targetWordCount === "number" ? chapter.targetWordCount : "none"}`,
+    targetWordCountLine,
     `must avoid: ${chapter.mustAvoid?.trim() || "none"}`,
     `payoff refs: ${chapter.payoffRefs.join(" | ") || "none"}`,
     `current task sheet draft: ${chapter.taskSheet?.trim() || "none"}`,

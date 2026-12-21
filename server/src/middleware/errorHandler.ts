@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
-import type { ApiResponse } from "@ai-novel/shared/types/api";
+import type { ApiResponse, UiMessage } from "@ai-novel/shared/types/api";
 import { ZodError } from "zod";
 import {randomUUID} from "node:crypto";
 import { validationUiMessage } from "./errors/validationUiMessage";
@@ -10,7 +10,12 @@ export class AppError extends Error {
   readonly statusCode: number;
   readonly details?: unknown;
 
-  constructor(message: string, statusCode = 500, details?: unknown) {
+  constructor(
+    message: string,
+    statusCode = 500,
+    details?: unknown,
+    readonly display?: { uiMessage: UiMessage; uiDetails?: UiMessage[] },
+  ) {
     super(message);
     this.name = "AppError";
     this.statusCode = statusCode;
@@ -18,13 +23,36 @@ export class AppError extends Error {
   }
 }
 
+/** Keep raw provider diagnostics intact. Only application errors carry trusted UI descriptors. */
+export function publicErrorMessage(error: unknown, fallback: string, key: string) {
+  if (!(error instanceof Error)) return { error: fallback, uiMessage: { key } };
+  const uiMessage = error instanceof AppError
+    ? error.display?.uiMessage ?? structuredErrorDetails(error.details).uiMessage as UiMessage | undefined
+    : undefined;
+  return { error: error.message, ...(uiMessage ? { uiMessage } : {}) };
+}
+
 function joinErrorParts(parts: Array<string | undefined>): string {
   return parts.map((part) => part?.trim() ?? "").filter(Boolean).join(" | ");
 }
 
 const RESERVED_ERROR_KEYS = new Set(["success", "error", "message", "code", "requestId"]);
-/** Only workflow-recovery fields already consumed by the client may join the public envelope. */
-const PUBLIC_ERROR_DETAIL_KEYS = new Set(["runId", "pauseKind", "pause", "unknownClaims", "sourceRoute", "sourceActionLabel", "uiMessage", "uiDetails", "sourceActionUiMessage"]);
+/** Only workflow-recovery and write-guard fields consumed by the client may join the public envelope. */
+const PUBLIC_ERROR_DETAIL_KEYS = new Set([
+  "runId",
+  "pauseKind",
+  "pause",
+  "unknownClaims",
+  "sourceRoute",
+  "sourceActionLabel",
+  "uiMessage",
+  "uiDetails",
+  "sourceActionUiMessage",
+  "writeGuardSummary",
+  "dependencyWarnings",
+  "driftDetails",
+  "latestPreview",
+]);
 
 /** Only explicit structured details from an AppError may join the public envelope. */
 function structuredErrorDetails(details: unknown): Record<string, unknown> {
@@ -75,7 +103,7 @@ export function errorHandler(
 
   if (process.env.AI_NOVEL_DEPLOYMENT === "demo-sandbox" && error instanceof Error
       && (("code" in error && error.code === "SQLITE_FULL") || error.message.includes("database or disk is full"))) {
-    res.status(507).json({success: false, code: "DEMO_STORAGE_LIMIT", error: "本次写入超出体验空间容量，请导出已保存的作品。"});
+    res.status(507).json({success: false, code: "DEMO_STORAGE_LIMIT", error: "本次写入超出体验空间容量，请导出已保存的作品。", uiMessage: { key: "serviceErrors:routeDemoFull" }});
     return;
   }
   if (error instanceof ZodError) {
@@ -96,6 +124,15 @@ export function errorHandler(
 
   if (error instanceof AppError) {
     const detail = typeof error.details === "string" ? error.details : undefined;
+    const detailCode =
+      error.details && typeof error.details === "object" && !Array.isArray(error.details)
+      && typeof (error.details as { code?: unknown }).code === "string"
+        ? (error.details as { code: string }).code
+        : undefined;
+    const errorCode =
+      "code" in error && typeof error.code === "string"
+        ? error.code
+        : detailCode;
     setRequestErrorMessage(res, error.message, detail);
     if (error.statusCode >= 500) {
       logServerError(req, error);
@@ -104,8 +141,22 @@ export function errorHandler(
       success: false,
       error: error.message,
       message: detail,
-      ...("code" in error && typeof error.code === "string" ? {code: error.code} : {}),
+      ...(errorCode ? { code: errorCode } : {}),
       ...structuredErrorDetails(error.details),
+      ...(error.display ? { uiMessage: error.display.uiMessage, uiDetails: error.display.uiDetails } : {}),
+      requestId,
+    });
+    return;
+  }
+
+  if (error instanceof Error && error.name === "ChapterArtifactContentVersionError") {
+    const guardSummary = (error as Error & { writeGuardSummary?: unknown }).writeGuardSummary;
+    setRequestErrorMessage(res, error.message);
+    res.status(409).json({
+      success: false,
+      error: error.message,
+      code: "CHAPTER_CONTENT_VERSION_CONFLICT",
+      ...(guardSummary !== undefined ? { writeGuardSummary: guardSummary } : {}),
       requestId,
     });
     return;

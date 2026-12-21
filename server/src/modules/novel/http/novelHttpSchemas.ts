@@ -192,10 +192,20 @@ export const volumeImpactSchema = z.object({
   versionId: z.string().trim().optional(),
 });
 
+export const volumeSyncDestructiveTargetSchema = z.object({
+  chapterId: z.string().trim().min(1),
+  action: z.enum(["delete", "clear_content"]),
+  expectedOrder: z.number().int().nonnegative(),
+  expectedUpdatedAt: z.string().nullable().optional(),
+  expectedContentHash: z.string().trim().min(1),
+  expectedHasContent: z.boolean(),
+});
+
 export const volumeSyncSchema = z.object({
   volumes: z.array(volumeSchema).min(1),
   preserveContent: z.boolean().optional(),
   applyDeletes: z.boolean().optional(),
+  confirmedDestructiveTargets: z.array(volumeSyncDestructiveTargetSchema).optional(),
 });
 
 export const chapterSchema = z.object({
@@ -221,6 +231,7 @@ export const chapterSchema = z.object({
 export const updateChapterSchema = z.object({
   expectedUpdatedAt: z.iso.datetime().optional(),
   expectedContent: z.string().nullable().optional(),
+  expectedContentHash: z.string().trim().min(8).max(128).nullable().optional(),
   title: z.string().trim().min(1).optional(),
   order: z.number().int().nonnegative().optional(),
   content: z.string().optional(),
@@ -359,6 +370,7 @@ export const volumeGenerateSchema = llmGenerateSchema.extend({
   draftVolumes: z.array(z.unknown()).optional(),
   draftWorkspace: volumeDocumentSchema.optional(),
   slimResponse: z.boolean().optional(),
+  polishChapterTitles: z.boolean().optional(),
 }).superRefine((value, ctx) => {
   if ((value.scope === "volume" || value.scope === "beat_sheet" || value.scope === "chapter_list" || value.scope === "rebalance") && !value.targetVolumeId) {
     ctx.addIssue({
@@ -433,6 +445,7 @@ const reviewIssueSchema = z.object({
 
 export const reviewSchema = llmGenerateSchema.extend({
   content: z.string().optional(),
+  focusRequest: z.string().trim().max(800).optional(),
 });
 
 export const repairSchema = llmGenerateSchema.extend({

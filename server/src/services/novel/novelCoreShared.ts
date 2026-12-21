@@ -1,3 +1,4 @@
+import { extractRedLineTexts, parseScopedRedLines } from "@ai-novel/shared/types/bookContractRedLines";
 import { normalizeWritingLanguage, type WritingLanguage } from "@ai-novel/shared/types/novel";
 import type { BookAnalysisSectionKey } from "@ai-novel/shared/types/bookAnalysis";
 import type { DirectorIssuePolicy } from "@ai-novel/shared/types/directorIssue";
@@ -61,6 +62,7 @@ export interface CreateNovelInput {
   referenceBookAnalysisSections?: BookAnalysisSectionKey[] | null;
   creativeCarryoverContractJson?: string | null;
   creativeCarryoverContractSchemaVersion?: number | null;
+  bookGoalJson?: string | null;
 }
 
 export interface UpdateNovelInput {
@@ -102,6 +104,7 @@ export interface UpdateNovelInput {
   worldId?: string | null;
   outline?: string | null;
   structuredOutline?: string | null;
+  bookGoalJson?: string | null;
 }
 
 export interface ChapterInput {
@@ -109,6 +112,8 @@ export interface ChapterInput {
   expectedUpdatedAt?: string;
   /** Exact saved body, so derived metadata updates do not conflict with prose edits. */
   expectedContent?: string | null;
+  /** Content hash captured before partial rewrite / AI revision, verified against persisted prose. */
+  expectedContentHash?: string | null;
   title: string;
   order: number;
   content?: string;
@@ -273,6 +278,7 @@ export interface StorylineImpactInput {
 
 export interface ReviewOptions extends LLMGenerateOptions {
   content?: string;
+  focusRequest?: string;
 }
 
 export interface RepairOptions extends LLMGenerateOptions {
@@ -380,16 +386,8 @@ export function normalizeNovelOutput<T extends {
             } = rest.bookContract;
             return {
               ...bookContractRest,
-              absoluteRedLines: (() => {
-              try {
-                const parsed = JSON.parse(absoluteRedLinesJson) as unknown;
-                return Array.isArray(parsed)
-                  ? parsed.filter((item): item is string => typeof item === "string")
-                  : [];
-              } catch {
-                return [];
-              }
-              })(),
+              absoluteRedLines: extractRedLineTexts(absoluteRedLinesJson, 20),
+              scopedAbsoluteRedLines: parseScopedRedLines(absoluteRedLinesJson, 20),
               createdAt: new Date(createdAt).toISOString(),
               updatedAt: new Date(updatedAt).toISOString(),
             };

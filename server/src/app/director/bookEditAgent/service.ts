@@ -98,6 +98,7 @@ export class BookEditAgentService {
     const contextVersion = artifactContentHash([
       snapshot.title,
       snapshot.bookContract,
+      snapshot.crossStageContext?.bookGoal?.updatedAt ?? null,
       snapshot.directives.length,
       snapshot.characters.length,
       snapshot.volumes.length,
@@ -256,7 +257,7 @@ export class BookEditAgentService {
       where: { scopeKey: bookEditScopeKey(novelId), id: turnId },
       select: { status: true },
     });
-    if (!turn) throw new AppError("找不到这条对话记录。", 404);
+    if (!turn) throw new AppError("找不到这条对话记录。", 404, { uiMessage: { key: "serviceErrors:conversationNotFound" } });
     return z.enum(["running", "completed", "failed", "interrupted"]).parse(turn.status);
   }
 
@@ -275,6 +276,7 @@ export class BookEditAgentService {
       scopeKey,
       operationIds: input.operationIds,
       mode: input.mode,
+      allowMissingDependencies: input.allowMissingDependencies,
     });
   }
 

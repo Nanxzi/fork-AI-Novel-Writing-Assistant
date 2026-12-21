@@ -5,11 +5,12 @@ import {
   type BookEditOperation,
   type QueuedBookEditBatch,
 } from "@ai-novel/shared/types/director/bookEditAgent";
+import { BOOK_EDIT_QUEUE_ARTIFACT_TYPE } from "../../../modules/director";
 import { prisma } from "../../../db/prisma";
 import { withSqliteRetry } from "../../../db/sqliteRetry";
 import { AppError } from "../../../middleware/errorHandler";
 
-export const BOOK_EDIT_QUEUE_ARTIFACT_TYPE = "book_edit_queue";
+export { BOOK_EDIT_QUEUE_ARTIFACT_TYPE };
 export const BOOK_EDIT_QUEUE_SCOPE = "book";
 const MAX_QUEUED_HISTORY = 16;
 const MAX_ACTIVE_QUEUED = 8;
@@ -131,24 +132,35 @@ export async function enqueueBookEditBatch(
     turnId: string;
     summary: string;
     operations: BookEditOperation[];
+    allowMissingDependencies?: boolean;
+    acknowledgedMissingDependencies?: Record<string, string[]>;
   },
   db: ArtifactDb = prisma,
 ): Promise<{ batch: QueuedBookEditBatch; batches: QueuedBookEditBatch[] }> {
   if (input.operations.length === 0) {
-    throw new AppError("没有可加入安全边界队列的结构修改项。", 400);
+    throw new AppError("没有可加入安全边界队列的结构修改项。", 400, { uiMessage: { key: "serviceErrors:thereAreNoStructuralEditsToQueueForASafe" } });
   }
   return withQueueWriteLock(novelId, db, async txDb => {
     const current = await readQueuedBookEditBatches(novelId, txDb);
     const activeCount = current.filter(item => item.status === "queued").length;
     if (activeCount >= MAX_ACTIVE_QUEUED) {
-      throw new AppError(`待生效队列最多排队 ${MAX_ACTIVE_QUEUED} 批修改，请等待当前步骤完成或先取消旧队列。`, 400);
+      throw new AppError(`待生效队列最多排队 ${MAX_ACTIVE_QUEUED} 批修改，请等待当前步骤完成或先取消旧队列。`, 400, { uiMessage: { key: "serviceErrors:upToEditBatchesCanWaitInTheQueueWait", params: { value: String(MAX_ACTIVE_QUEUED) } } });
     }
+    const hasScopedAck = Boolean(
+      input.acknowledgedMissingDependencies
+      && Object.keys(input.acknowledgedMissingDependencies).length > 0,
+    );
     const batch: QueuedBookEditBatch = {
       id: `qedit_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
       turnId: input.turnId,
       summary: input.summary.trim().slice(0, 600) || "待生效的结构修改",
       operations: input.operations,
       status: "queued",
+      ...(hasScopedAck
+        ? { acknowledgedMissingDependencies: input.acknowledgedMissingDependencies }
+        : input.allowMissingDependencies
+          ? { allowMissingDependencies: true }
+          : {}),
       createdAt: new Date().toISOString(),
       appliedAt: null,
       error: null,
@@ -167,10 +179,10 @@ export async function cancelQueuedBookEditBatch(
     const current = await readQueuedBookEditBatches(novelId, txDb);
     const target = current.find(item => item.id === batchId);
     if (!target) {
-      throw new AppError("找不到这条待生效修改批次。", 404);
+      throw new AppError("找不到这条待生效修改批次。", 404, { uiMessage: { key: "serviceErrors:pendingEditBatchNotFound" } });
     }
     if (target.status !== "queued") {
-      throw new AppError("该批次已处理，无法取消。", 409);
+      throw new AppError("该批次已处理，无法取消。", 409, { uiMessage: { key: "serviceErrors:thisBatchWasProcessedAndCantBeCancelled" } });
     }
     const next = current.map(item =>
       item.id === batchId ? { ...item, status: "cancelled" as const } : item,

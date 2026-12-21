@@ -32,6 +32,12 @@ import {
   buildPreviousChaptersSummary,
 } from "./runtimeContextBlocks";
 import { buildStoryModePromptBlock, normalizeStoryModeOutput } from "../../storyMode/storyModeProfile";
+import { filterFreshChapterSummaries } from "./artifactSync/chapterSummaryFreshness";
+import { findRecentNonEmptyChapters } from "./nonEmptyChapterQuery";
+import {
+  extractAttributedVoiceQuotesFromEvidence,
+  filterVerifiedMindEvidence,
+} from "../characterDialogue/voiceContext";
 import { mapRowToPlan } from "../storyMacro/storyMacroPlanPersistence";
 import {
   buildBookContractContext,
@@ -120,7 +126,7 @@ export class GenerationContextAssembler {
     }
     const activeManuscriptChapters = await readActiveManuscriptChapters(prisma as never, novelId);
     const manuscriptChapter = activeManuscriptChapters?.find(item => item.id === chapterId);
-    if (activeManuscriptChapters && !manuscriptChapter) throw new AppError("本章已停用，请从原稿修订工作区恢复后再操作。", 409);
+    if (activeManuscriptChapters && !manuscriptChapter) throw new AppError("本章已停用，请从原稿修订工作区恢复后再操作。", 409, { uiMessage: { key: "serviceErrors:restoreThisDisabledChapterInTheManuscriptRevisionWorkspaceFirst" } });
     const effectiveOrder = manuscriptChapter?.order ?? chapter.order;
     const confirmedChapterContract = await readConfirmedPageChapter(prisma, novelId, chapterId);
     // A changed outline can guide review of saved prose while the original execution receipt still protects its task and scenes.
@@ -172,26 +178,22 @@ export class GenerationContextAssembler {
         },
         orderBy: [{ createdAt: "desc" }],
       }),
-      activeManuscriptChapters ? Promise.resolve([]) : prisma.chapterSummary.findMany({
-        where: {
-          novelId,
-          chapter: { order: { lt: chapter.order } },
-        },
-        include: { chapter: true },
-        orderBy: { chapter: { order: "desc" } },
-        take: 3,
-      }),
       activeManuscriptChapters
-        ? Promise.resolve(activeManuscriptChapters.filter(item => item.order < effectiveOrder && item.content != null).slice(-1).map(item => ({order: item.order, title: item.title, content: item.content})).reverse())
-        : prisma.chapter.findMany({
-        where: {
-          novelId,
-          order: { lt: chapter.order },
-          content: { not: null },
-        },
-        orderBy: { order: "desc" },
-        take: 1,
-        select: { order: true, title: true, content: true },
+        ? Promise.resolve([])
+        : prisma.chapterSummary.findMany({
+          where: {
+            novelId,
+            chapter: { order: { lt: chapter.order } },
+          },
+          include: { chapter: true },
+          orderBy: { chapter: { order: "desc" } },
+          take: 6,
+        }),
+      findRecentNonEmptyChapters({
+        novelId,
+        limit: 1,
+        beforeOrder: effectiveOrder,
+        activeManuscriptChapters,
       }),
       prisma.creativeDecision.findMany({
         where: {
@@ -209,8 +211,8 @@ export class GenerationContextAssembler {
         select: {
           characterId: true, currentInterpretation: true, privateIntent: true, activePlan: true,
           emotionalStance: true, actionTendency: true, decisionTrigger: true, beliefsJson: true,
-          misbeliefsJson: true, evidenceJson: true, confidence: true, sourceChapterId: true,
-          sourceChapter: { select: { order: true } },
+          misbeliefsJson: true, evidenceJson: true, confidence: true, sourceChapterId: true, updatedAt: true,
+          sourceChapter: { select: { order: true, content: true, humanEditedAt: true } },
         },
         orderBy: { updatedAt: "desc" },
       }),
@@ -272,7 +274,8 @@ export class GenerationContextAssembler {
     const canonicalState = resolvedStateDrivenContext.snapshot;
 
     const canonicalLedger = buildRuntimeLedgerFromCanonical(canonicalState);
-    const previousChaptersSummary = buildPreviousChaptersSummary(request.previousChaptersSummary, summaries);
+    const freshSummaries = (await filterFreshChapterSummaries(novelId, summaries)).slice(0, 3);
+    const previousChaptersSummary = buildPreviousChaptersSummary(request.previousChaptersSummary, freshSummaries);
     const mappedOpenConflicts = buildRuntimeOpenConflictsFromCanonical(canonicalState);
     const storyMacroPlan = novel.storyMacroPlan ? mapRowToPlan(novel.storyMacroPlan) : null;
     const volumeWindow = buildVolumeWindowContext(buildRuntimeVolumeWindowSeed(
@@ -415,7 +418,25 @@ export class GenerationContextAssembler {
       decisionTrigger: item.decisionTrigger,
       beliefs: parseMindItems(item.beliefsJson),
       misbeliefs: parseMindItems(item.misbeliefsJson),
-      evidence: parseMindItems(item.evidenceJson),
+      evidence: filterVerifiedMindEvidence(
+        parseMindItems(item.evidenceJson),
+        {
+          sourceChapterContent: item.sourceChapter?.content ?? null,
+          sourceChapterHumanEditedAt: item.sourceChapter?.humanEditedAt ?? null,
+          snapshotUpdatedAt: item.updatedAt,
+        },
+      ),
+      verifiedVoiceQuotes: extractAttributedVoiceQuotesFromEvidence(
+        parseMindItems(item.evidenceJson),
+        item.sourceChapter?.content ?? null,
+        {
+          rejectUnversioned: Boolean(
+            item.sourceChapter?.humanEditedAt
+            && item.updatedAt
+            && new Date(item.sourceChapter.humanEditedAt).getTime() > new Date(item.updatedAt).getTime(),
+          ),
+        },
+      ).slice(0, 2),
       confidence: item.confidence,
       sourceChapterId: item.sourceChapterId,
     }));
@@ -502,7 +523,7 @@ export class GenerationContextAssembler {
         order: chapter.order,
         content: chapter.content ?? null,
         expectation: chapter.expectation ?? null,
-        targetWordCount: chapter.targetWordCount ?? null,
+        targetWordCount: chapter.targetWordCount ?? novel.defaultChapterLength ?? null,
         conflictLevel: chapter.conflictLevel ?? null,
         revealLevel: chapter.revealLevel ?? null,
         mustAvoid: chapter.mustAvoid ?? null,
@@ -697,7 +718,7 @@ export class GenerationContextAssembler {
         order: chapter.order,
         content: chapter.content ?? null,
         expectation: chapter.expectation ?? null,
-        targetWordCount: chapter.targetWordCount ?? null,
+        targetWordCount: chapter.targetWordCount ?? novel.defaultChapterLength ?? null,
         conflictLevel: chapter.conflictLevel ?? null,
         revealLevel: chapter.revealLevel ?? null,
         mustAvoid: chapter.mustAvoid ?? null,
@@ -711,17 +732,11 @@ export class GenerationContextAssembler {
 
   private async buildOpeningConstraintHint(novelId: string, chapterOrder: number): Promise<string> {
     const active = await readActiveManuscriptChapters(prisma as never, novelId);
-    const recentChapters = active
-      ? active.filter(chapter => chapter.order < chapterOrder && chapter.content != null).slice(-OPENING_COMPARE_LIMIT).reverse()
-      : await prisma.chapter.findMany({
-      where: {
-        novelId,
-        order: { lt: chapterOrder },
-        content: { not: null },
-      },
-      orderBy: { order: "desc" },
-      take: OPENING_COMPARE_LIMIT,
-      select: { order: true, title: true, content: true },
+    const recentChapters = await findRecentNonEmptyChapters({
+      novelId,
+      limit: OPENING_COMPARE_LIMIT,
+      beforeOrder: chapterOrder,
+      activeManuscriptChapters: active,
     });
 
     const openingList = recentChapters
@@ -738,7 +753,7 @@ export class GenerationContextAssembler {
 
     const expressionEchoHint = buildRollingExpressionEchoHint(recentChapters);
     return [
-      "近期章节开头与表达惯性（避免复用相同起手结构、句首或收尾余韵）：",
+      "近期章节开头与表达惯性（硬避重：严禁连续多章以同一主角姓名作为首句主语起手，也禁止复用相同的开场动作、地点或收尾余韵；请轮换对话先声、环境动静、配角行动、物件特写或冲突中段切入等不同起笔方式）：",
       ...openingList.map((item) => `- 第 ${item.order} 章《${item.title}》开头：${item.opening}`),
       ...(expressionEchoHint ? ["", expressionEchoHint] : []),
     ].join("\n");

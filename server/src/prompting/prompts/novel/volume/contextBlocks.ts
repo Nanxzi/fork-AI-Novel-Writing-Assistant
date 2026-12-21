@@ -1,7 +1,9 @@
 import { formatCreativeCarryoverForChapterPlanning } from "@ai-novel/shared/types/creativeCarryoverContract";
 import { createContextBlock } from "../../../core/contextBudget";
 import type { PromptContextBlock } from "../../../core/promptTypes";
+import { buildBookGoalContextBlock } from "../bookGoalContext";
 import {
+  buildAuthorLockedPeakAnchorsContext,
   buildBeatCard,
   buildBeatChapterRangeContext,
   buildBeatChapterSummary,
@@ -17,6 +19,8 @@ import {
   buildSoftFutureVolumeSummary,
   buildStoryMacroContext,
   buildStrategyContext,
+  buildTargetVolumePeakContext,
+  buildWholeBookDirectionContext,
   buildWindowedVolumeContext,
   type VolumeBeatSheetPromptInput,
   type VolumeChapterDetailPromptInput,
@@ -59,6 +63,28 @@ function guidanceBlock(guidance?: string): PromptContextBlock | null {
   });
 }
 
+function bookGoalBlock(
+  novel: VolumeStrategyPromptInput["novel"],
+  purposeHint: string,
+): PromptContextBlock | null {
+  return buildBookGoalContextBlock(novel.bookGoal, {
+    writingLanguage: novel.writingLanguage,
+    purposeHint,
+    priority: 99,
+  });
+}
+
+function wholeBookDirectionBlock(storyMacroPlan: VolumeStrategyPromptInput["storyMacroPlan"]): PromptContextBlock | null {
+  const content = buildWholeBookDirectionContext(storyMacroPlan);
+  return content ? createContextBlock({
+    id: "whole_book_direction",
+    group: "whole_book_direction",
+    priority: 97,
+    required: true,
+    content: `Whole-book direction (the final volumes must reach the last roadmap stage):\n${content}`,
+  }) : null;
+}
+
 export function buildVolumeStrategyContextBlocks(input: VolumeStrategyPromptInput): PromptContextBlock[] {
   return [
     createContextBlock({
@@ -68,17 +94,27 @@ export function buildVolumeStrategyContextBlocks(input: VolumeStrategyPromptInpu
       required: true,
       content: `Novel contract:\n${buildCommonNovelContext(input.novel)}`,
     }),
+    bookGoalBlock(
+      input.novel,
+      input.novel.writingLanguage === "en"
+        ? "The final 1-2 volumes must carry [author_locked] ending goals and avoid locked exclusions."
+        : "最后 1-2 卷必须承担 [author_locked] 终局目标与核心对决，整套分卷不得触碰已锁定的 avoid 方向。",
+    ),
+    wholeBookDirectionBlock(input.storyMacroPlan),
     createContextBlock({
       id: "macro_constraints",
       group: "macro_constraints",
       priority: 92,
-      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan)}`,
+      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan, { omitWholeBookDirection: true })}`,
     }),
     createContextBlock({
       id: "existing_volume_window",
       group: "existing_volume_window",
       priority: 88,
-      content: `Existing volume window:\n${buildWindowedVolumeContext(input.workspace.volumes)}`,
+      content: [
+        `Existing volume window:\n${buildWindowedVolumeContext(input.workspace.volumes)}`,
+        buildAuthorLockedPeakAnchorsContext(input.workspace.strategyPlan),
+      ].filter(Boolean).join("\n\n"),
     }),
     createContextBlock({
       id: "volume_count_guidance",
@@ -91,7 +127,19 @@ export function buildVolumeStrategyContextBlocks(input: VolumeStrategyPromptInpu
   ].filter((block): block is PromptContextBlock => Boolean(block));
 }
 
-export function buildVolumeStrategyCritiqueContextBlocks(input: VolumeStrategyCritiquePromptInput): PromptContextBlock[] {
+export function buildVolumeStrategyCritiqueContextBlocks(
+  input: VolumeStrategyCritiquePromptInput,
+  currentPlan?: { writtenEvidence: string; source: "saved_strategy" | "derived_from_volumes" },
+): PromptContextBlock[] {
+  const volumes = currentPlan ? [...input.workspace.volumes].sort((a, b) => a.sortOrder - b.sortOrder) : [];
+  const currentEvidence = currentPlan ? [
+    "当前实际分卷为检查对象，策略仅供对照。冲突时指出现行分卷的偏差，区分已写事实和未写计划。未提供的内容标明无法核实。",
+    `Strategy source: ${currentPlan.source}`,
+    ...volumes.map((volume, i) => i >= volumes.length - 2
+      ? buildCompactVolumeCard(volume)
+      : `#${volume.sortOrder} ${volume.title} | ${volume.summary?.slice(0, 160) ?? ""} | 高潮：${volume.climax?.slice(0, 120) ?? ""}`),
+    currentPlan.writtenEvidence,
+  ].filter(Boolean).join("\n") : "";
   return [
     createContextBlock({
       id: "book_contract",
@@ -100,11 +148,18 @@ export function buildVolumeStrategyCritiqueContextBlocks(input: VolumeStrategyCr
       required: true,
       content: `Novel contract:\n${buildCommonNovelContext(input.novel)}`,
     }),
+    bookGoalBlock(
+      input.novel,
+      input.novel.writingLanguage === "en"
+        ? "Check whether the final 1-2 volumes deliver [author_locked] ending goals and respect locked avoid exclusions."
+        : "重点核查最后 1-2 卷是否承担 [author_locked] 终局目标、是否触碰已锁定的 avoid 方向，仅对已锁定项按硬约束审查。",
+    ),
+    wholeBookDirectionBlock(input.storyMacroPlan),
     createContextBlock({
       id: "macro_constraints",
       group: "macro_constraints",
       priority: 92,
-      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan)}`,
+      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan, { omitWholeBookDirection: true })}`,
     }),
     createContextBlock({
       id: "strategy_context",
@@ -113,7 +168,14 @@ export function buildVolumeStrategyCritiqueContextBlocks(input: VolumeStrategyCr
       required: true,
       content: `Strategy plan:\n${buildStrategyContext(input.strategyPlan)}`,
     }),
-    createContextBlock({
+    currentPlan ? createContextBlock({
+      id: "current_plan_evidence",
+      group: "existing_volume_window",
+      priority: 98,
+      required: true,
+      allowSummary: false,
+      content: currentEvidence,
+    }) : createContextBlock({
       id: "existing_volume_window",
       group: "existing_volume_window",
       priority: 84,
@@ -132,11 +194,18 @@ export function buildVolumeSkeletonContextBlocks(input: VolumeSkeletonPromptInpu
       required: true,
       content: `Novel contract:\n${buildCommonNovelContext(input.novel)}`,
     }),
+    bookGoalBlock(
+      input.novel,
+      input.novel.writingLanguage === "en"
+        ? "Ensure the final 1-2 volume skeletons concretely deliver [author_locked] ending goals and avoid locked exclusions."
+        : "最后 1-2 卷的主承诺、主角成长与卷高潮必须落实 [author_locked] 终局目标与必兑现看点，不得落入 avoid 方向。",
+    ),
+    wholeBookDirectionBlock(input.storyMacroPlan),
     createContextBlock({
       id: "macro_constraints",
       group: "macro_constraints",
       priority: 92,
-      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan)}`,
+      content: `Story macro:\n${buildStoryMacroContext(input.storyMacroPlan, { omitWholeBookDirection: true })}`,
     }),
     createContextBlock({
       id: "strategy_context",
@@ -199,7 +268,10 @@ export function buildVolumeBeatSheetContextBlocks(input: VolumeBeatSheetPromptIn
       reuseScope: "volume",
       priority: 100,
       required: true,
-      content: `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+      content: [
+        `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+        buildTargetVolumePeakContext(input.strategyPlan, input.targetVolume),
+      ].filter(Boolean).join("\n\n"),
     }),
     createContextBlock({
       id: "target_chapter_count",
@@ -258,7 +330,10 @@ export function buildVolumeChapterListContextBlocks(input: VolumeChapterListProm
       reuseScope: "volume",
       priority: 100,
       required: true,
-      content: `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+      content: [
+        `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+        buildTargetVolumePeakContext(input.strategyPlan, input.targetVolume),
+      ].filter(Boolean).join("\n\n"),
     }),
     createContextBlock({
       id: "target_beat_contract",
@@ -344,7 +419,10 @@ export function buildVolumeChapterDetailContextBlocks(input: VolumeChapterDetail
       reuseScope: "volume",
       priority: 100,
       required: true,
-      content: `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+      content: [
+        `Target volume:\n${buildCompactVolumeCard(input.targetVolume)}`,
+        buildTargetVolumePeakContext(input.strategyPlan, input.targetVolume),
+      ].filter(Boolean).join("\n\n"),
     }),
     createContextBlock({
       id: "target_beat_sheet",
@@ -389,7 +467,7 @@ export function buildVolumeChapterDetailContextBlocks(input: VolumeChapterDetail
       group: "chapter_detail_draft",
       priority: 96,
       required: true,
-      content: `Existing draft:\n${buildChapterDetailDraft(input.targetChapter, input.detailMode)}`,
+      content: `Existing draft:\n${buildChapterDetailDraft(input.targetChapter, input.detailMode, input.novel.defaultChapterLength)}`,
     }),
     ...(input.targetChapter.plannedCharacterIds !== undefined ? [createContextBlock({
       id:"character_initial_schedule",group:"character_initial_schedule",priority:98,required:true,

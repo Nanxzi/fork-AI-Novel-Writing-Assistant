@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { DesktopUiLocale } from "./runtime/locale/contract";
 
+// Sandboxed preload cannot require local modules. Keep this list checked against the generated locale type.
+const UI_LOCALES = { "zh-CN": true, en: true } satisfies Record<DesktopUiLocale, true>;
 const BOOTSTRAP_CHANNEL = "desktop:bootstrap-state-changed";
 const UPDATER_CHANNEL = "desktop:updater-state-changed";
 
@@ -13,9 +16,14 @@ function readRuntimeConfig(): unknown {
     const config: unknown = JSON.parse(rawConfig);
     if (config && typeof config === "object" && "mode" in config && config.mode === "desktop") {
       try {
-        // The handler reads one in-memory value; no disk or service work blocks preload.
+        // Both handlers read in-memory preferences only, including on renderer reload.
         const uiLocale: unknown = ipcRenderer.sendSync("desktop:get-ui-locale");
-        if (uiLocale === "en" || uiLocale === "zh-CN") return { ...config, uiLocale };
+        const uiFontSize: unknown = ipcRenderer.sendSync("desktop:get-ui-font-size");
+        return {
+          ...config,
+          ...(typeof uiLocale === "string" && Object.hasOwn(UI_LOCALES, uiLocale) ? { uiLocale } : {}),
+          uiFontSize,
+        };
       } catch { /* Keep the initial runtime preference if native IPC is unavailable. */ }
     }
     return config;
@@ -28,7 +36,8 @@ contextBridge.exposeInMainWorld("__AI_NOVEL_RUNTIME__", readRuntimeConfig());
 contextBridge.exposeInMainWorld("__AI_NOVEL_DESKTOP__", {
   getDismissedOnboardingTips: (): Promise<string[]> => ipcRenderer.invoke("desktop:get-dismissed-onboarding-tips"),
   dismissOnboardingTip: (storageKey: string): Promise<string[]> => ipcRenderer.invoke("desktop:dismiss-onboarding-tip", storageKey),
-  setUiLocale: (locale: "zh-CN" | "en") => ipcRenderer.invoke("desktop:set-ui-locale", locale),
+  setUiLocale: (locale: DesktopUiLocale) => ipcRenderer.invoke("desktop:set-ui-locale", locale),
+  setUiFontSize: (size: import("./runtime/locale").DesktopUiFontSize) => ipcRenderer.invoke("desktop:set-ui-font-size", size),
   getBootstrapSnapshot: () => ipcRenderer.invoke("desktop:get-bootstrap-snapshot"),
   getDataImportSnapshot: () => ipcRenderer.invoke("desktop:get-data-import-snapshot"),
   subscribeBootstrapState: (listener: (snapshot: unknown) => void) => {
@@ -47,6 +56,8 @@ contextBridge.exposeInMainWorld("__AI_NOVEL_DESKTOP__", {
     ipcRenderer.send("desktop:app-shell-ready");
   },
   getUpdaterSnapshot: () => ipcRenderer.invoke("desktop:get-updater-snapshot"),
+  getLanAccessSnapshot: () => ipcRenderer.invoke("desktop:get-lan-access-snapshot"),
+  setLanAccessEnabled: (enabled: boolean) => ipcRenderer.invoke("desktop:set-lan-access-enabled", enabled),
   subscribeUpdaterStatus: (listener: (snapshot: unknown) => void) => {
     const wrappedListener = (_event: unknown, snapshot: unknown) => {
       listener(snapshot);
@@ -64,4 +75,8 @@ contextBridge.exposeInMainWorld("__AI_NOVEL_DESKTOP__", {
   restartApp: () => ipcRenderer.invoke("desktop:restart-app"),
   importLegacyDatabase: (options?: { preferSuggested?: boolean }) =>
     ipcRenderer.invoke("desktop:import-legacy-database", options),
+  getDataBackupSnapshot: () => ipcRenderer.invoke("desktop:get-data-backup-snapshot"),
+  exportDataBackup: () => ipcRenderer.invoke("desktop:export-data-backup"),
+  importDataBackup: () => ipcRenderer.invoke("desktop:import-data-backup"),
+  openDataBackupDirectory: () => ipcRenderer.invoke("desktop:open-data-backup-directory"),
 });

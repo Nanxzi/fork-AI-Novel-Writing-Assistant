@@ -1,10 +1,18 @@
 import UiText from "@/components/i18n/LocalizedText";
 import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
+import { useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { WriteGuardSummary } from "@ai-novel/shared/types/writeGuard";
+import { WriteGuardSummaryNotice } from "@/components/common/WriteGuardSummaryNotice";
+import { polishNovelVolumeChapterTitles } from "@/api/novel/volumes";
+import { queryKeys } from "@/api/queryKeys";
 import AiButton from "@/components/common/AiButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { toast } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
+import { useLLMStore } from "@/store/llmStore";
 import { Trash2 } from "lucide-react";
 import {
   getChapterExecutionDetailStatus,
@@ -23,6 +31,7 @@ type StructuredBeatSheet = StructuredTabViewProps["beatSheets"][number];
 type StructuredBeat = StructuredBeatSheet["beats"][number];
 
 interface StructuredChapterListCardProps {
+  novelId?: string;
   selectedVolume: StructuredVolume;
   selectedBeat: StructuredBeat | null;
   selectedBeatKey: string;
@@ -77,6 +86,7 @@ function chapterHasDraftContent(chapter: StructuredChapter, draftedChapterIds: S
 export default function StructuredChapterListCard(props: StructuredChapterListCardProps) {
   useUiTranslation("novelStructuredChapterListCard");
   const {
+    novelId,
     selectedVolume,
     selectedBeat,
     selectedBeatKey,
@@ -99,6 +109,70 @@ export default function StructuredChapterListCard(props: StructuredChapterListCa
     onSelectBeatKey,
     onSelectChapter,
   } = props;
+
+  const queryClient = useQueryClient();
+  const llm = useLLMStore();
+  const [polishGuardSummary, setPolishGuardSummary] = useState<WriteGuardSummary | null>(null);
+  const polishableChapters = (selectedBeatKey === "all" ? selectedVolumeChapters : visibleChapters)
+    .filter((chapter) => !chapterHasDraftContent(chapter, draftedChapterIds));
+  const polishTitlesMutation = useMutation({
+    mutationFn: async (overrideChapterOrders?: number[]) => {
+      if (!novelId) {
+        throw new Error(uiI18n.t("polishChapterTitlesFailed", { ns: "novelStructuredChapterListCard" }));
+      }
+      const response = await polishNovelVolumeChapterTitles(novelId, selectedVolume.id, {
+        provider: llm.provider || undefined,
+        model: llm.model || undefined,
+        temperature: llm.temperature,
+        chapterOrders: overrideChapterOrders ?? (selectedBeatKey === "all"
+          ? undefined
+          : polishableChapters.map((chapter) => chapter.chapterOrder)),
+      });
+      if (!response.success || !response.data) {
+        throw new Error(response.error || uiI18n.t("polishChapterTitlesFailed", { ns: "novelStructuredChapterListCard" }));
+      }
+      return response.data;
+    },
+    onSuccess: async (result) => {
+      const skippedCount = result.skippedOrders?.length ?? 0;
+      if (result.writeGuardSummary && result.writeGuardSummary.items.length > 0) {
+        setPolishGuardSummary(result.writeGuardSummary);
+      } else {
+        setPolishGuardSummary(null);
+      }
+      if (novelId && (result.polishedCount > 0 || skippedCount > 0)) {
+        queryClient.setQueryData(queryKeys.novels.volumeWorkspace(novelId), {
+          success: true,
+          message: "Volume workspace updated.",
+          data: result.workspace,
+        });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.novels.detail(novelId) }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.novels.chapters(novelId) }),
+        ]);
+      }
+      toast.success(
+        result.polishedCount > 0
+          ? (skippedCount > 0
+            ? uiI18n.t("polishChapterTitlesPartial", {
+              ns: "novelStructuredChapterListCard",
+              count: result.polishedCount,
+              skipped: skippedCount,
+            })
+            : uiI18n.t("polishChapterTitlesDone", { ns: "novelStructuredChapterListCard", count: result.polishedCount }))
+          : (skippedCount > 0
+            ? uiI18n.t("polishChapterTitlesSkippedAll", { ns: "novelStructuredChapterListCard" })
+            : uiI18n.t("polishChapterTitlesUnchanged", { ns: "novelStructuredChapterListCard" })),
+      );
+    },
+    onError: (error) => {
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : uiI18n.t("polishChapterTitlesFailed", { ns: "novelStructuredChapterListCard" }),
+      );
+    },
+  });
 
   const isGeneratingCurrentVolume = isGeneratingChapterList && generatingChapterListVolumeId === selectedVolume.id;
   const matchedChapterIds = new Set<string>();
@@ -184,10 +258,23 @@ export default function StructuredChapterListCard(props: StructuredChapterListCa
               <AiButton
                 variant="outline"
                 onClick={() => onGenerateChapterList(selectedVolume.id, { generationMode: "full_volume" })}
-                disabled={isGeneratingChapterList || locked}
+                disabled={isGeneratingChapterList || polishTitlesMutation.isPending || locked}
               >
                 {isGeneratingFullVolume ? uiI18n.t("generatingTheWholeVolume", {ns: "novelStructuredChapterListCard"}) : uiI18n.t("advancedGenerateAllChapterTitles", {ns: "novelStructuredChapterListCard"})}
               </AiButton>
+              {novelId && selectedVolumeChapters.length > 0 ? (
+                <AiButton
+                  variant="outline"
+                  onClick={() => polishTitlesMutation.mutate(undefined)}
+                  disabled={isGeneratingChapterList || polishTitlesMutation.isPending || locked || polishableChapters.length === 0}
+                >
+                  {polishTitlesMutation.isPending
+                    ? uiI18n.t("polishingChapterTitles", {ns: "novelStructuredChapterListCard"})
+                    : selectedBeatKey === "all"
+                      ? uiI18n.t("polishUnwrittenTitles", {ns: "novelStructuredChapterListCard"})
+                      : uiI18n.t("polishBeatUnwrittenTitles", {ns: "novelStructuredChapterListCard"})}
+                </AiButton>
+              ) : null}
             </div>
           </div>
 
@@ -206,6 +293,22 @@ export default function StructuredChapterListCard(props: StructuredChapterListCa
         </div>
       </CardHeader>
       <CardContent className="space-y-3 pt-0">
+        {polishGuardSummary ? (
+          <WriteGuardSummaryNotice
+            summary={polishGuardSummary}
+            regenerating={polishTitlesMutation.isPending}
+            onRegenerate={(items) => {
+              const targetIds = new Set(items.map((item) => item.targetId));
+              const retryOrders = selectedVolumeChapters
+                .filter((chapter) => targetIds.has(chapter.id) && !chapterHasDraftContent(chapter, draftedChapterIds))
+                .map((chapter) => chapter.chapterOrder);
+              if (retryOrders.length > 0) {
+                polishTitlesMutation.mutate(retryOrders);
+              }
+            }}
+            onDismiss={() => setPolishGuardSummary(null)}
+          />
+        ) : null}
         {isGeneratingCurrentVolume ? (
           <div className="space-y-2 text-sm" role="status" aria-live="polite">
             <div>{chapterListProgress?.label ?? uiI18n.t("preparingChapterPlanningContext", {ns: "novelStructuredChapterListCard"})}</div>

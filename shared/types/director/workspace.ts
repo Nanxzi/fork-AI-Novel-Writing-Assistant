@@ -1,5 +1,7 @@
 import type {SimpleCreationShelfProjection} from "../novel.js";
 import type {Character} from "../novelCharacter.js";
+import type {BookGoal} from "./bookGoal.js";
+import type {BookRoadmap} from "../storyMacro.js";
 import type {StoryWorldSlice} from "../storyWorldSlice.js";
 import type {World, WorldStructuredData} from "../world.js";
 import type {PayoffLedgerItem} from "../payoffLedger.js";
@@ -28,7 +30,7 @@ export type DirectorWorldMaterials = NonNullable<ShelfMaterials["world"]> & {
 };
 
 export type DirectorCharacterMaterials = ShelfMaterials["characters"][number] & Pick<Character,
-  "castRole" | "currentState" | "background" | "development" | "relationToProtagonist" | "identityLabel" | "factionLabel" | "stanceLabel"
+  "gender" | "castRole" | "currentState" | "background" | "development" | "relationToProtagonist" | "identityLabel" | "factionLabel" | "stanceLabel"
   | "powerLevel" | "realm" | "outerGoal" | "innerNeed" | "fear" | "wound" | "misbelief" | "secret" | "moralLine"
   | "firstImpression" | "appearance" | "physique" | "attireStyle" | "signatureDetail" | "voiceTexture"
   | "presenceImpression" | "arcStart" | "arcMidpoint" | "arcClimax" | "arcEnd">;
@@ -43,5 +45,10 @@ export type DirectorWorkspaceMaterials = Omit<ShelfMaterials, "world" | "charact
     escalationLadder?: string | null;
     relationshipMainline?: string | null;
     absoluteRedLines?: string[];
+    scopedAbsoluteRedLines?: import("../bookContractRedLines.js").ScopedRedLine[];
   };
+  bookGoal?: BookGoal | null;
+  roadmap?: BookRoadmap | null;
+  macroCurrentPhase?: number | null;
+  endingFlavor?: string | null;
 };

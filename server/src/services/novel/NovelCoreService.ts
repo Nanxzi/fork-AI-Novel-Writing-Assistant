@@ -83,6 +83,14 @@ export class NovelCoreService {
     return this.crudService.listChapters(novelId);
   }
 
+  async getChapterCatalog(novelId: string) {
+    return this.crudService.getChapterCatalog(novelId);
+  }
+
+  async getChapterById(novelId: string, chapterId: string) {
+    return this.crudService.getChapterById(novelId, chapterId);
+  }
+
   async createChapter(novelId: string, input: ChapterInput) {
     return this.crudService.createChapter(novelId, input);
   }
@@ -299,7 +307,19 @@ export class NovelCoreService {
     return this.snapshotService.getChapterSnapshot(novelId, chapterId, snapshotId);
   }
 
-  async restoreFromSnapshot(novelId: string, snapshotId: string) {
-    return this.snapshotService.restoreFromSnapshot(novelId, snapshotId);
+  async previewRestoreFromSnapshot(
+    novelId: string,
+    snapshotId: string,
+    options?: Parameters<NovelCoreSnapshotService["previewRestoreFromSnapshot"]>[2],
+  ) {
+    return this.snapshotService.previewRestoreFromSnapshot(novelId, snapshotId, options);
+  }
+
+  async restoreFromSnapshot(
+    novelId: string,
+    snapshotId: string,
+    options?: Parameters<NovelCoreSnapshotService["restoreFromSnapshot"]>[2],
+  ) {
+    return this.snapshotService.restoreFromSnapshot(novelId, snapshotId, options);
   }
 }

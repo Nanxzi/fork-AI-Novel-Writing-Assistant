@@ -4,17 +4,26 @@ import { ArrowLeft, ArrowUp, BookCopy, Brain, CheckCircle2, MessageSquarePlus, S
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import type {
   BookOpeningReferenceClosenessMode,
+  CreateBookOpeningTrialSceneInput,
   LaunchBookOpeningInput,
 } from "@ai-novel/shared/types/director/bookOpeningAgent";
+import type { BookEndingOption, SuggestBookEndingOptionsInput } from "@ai-novel/shared/types/director/bookGoal";
 import { listBookAnalyses } from "@/api/bookAnalysis";
 import { queryKeys } from "@/api/queryKeys";
 import {
+  adoptBookOpeningTrialScene,
   bookOpeningAgentTurnStreamUrl,
+  clearAdoptedBookOpeningTrialScene,
+  createBookOpeningTrialScene,
+  deleteBookOpeningTrialScene,
+  discardAllBookOpeningTrialScenes,
   getBookOpeningSession,
+  interruptBookOpeningTrialScene,
   interruptBookOpeningTurn,
   launchBookOpeningSession,
   listBookOpeningSessions,
   sendBookOpeningMessage,
+  suggestBookOpeningEndingOptions,
 } from "@/api/directorBookOpeningAgent";
 import { AgentThinking } from "@/components/agentConversation/AgentThinking";
 import { useAgentReplyPreview } from "@/components/agentConversation/useAgentReplyPreview";
@@ -23,7 +32,9 @@ import { useCreationSetup } from "@/components/onboarding/CreationSetupContext";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { getLocale, i18n as uiI18n, useTranslation as useUiTranslation } from "@/i18n";
+import type { WritingLanguage } from "@ai-novel/shared/types/novel";
 import { BookOpeningBriefPanel } from "./BookOpeningBriefPanel";
+import { BookOpeningTrialDialog } from "./BookOpeningTrialDialog";
 
 const REASONING_STORAGE_KEY = "director-book-opening-reasoning-enabled";
 
@@ -94,6 +105,7 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
   const refClosenessFromUrl = searchParams.get("closeness") === "structure_only"
     ? "structure_only"
     : "same_genre_skeleton";
+  const [initialWritingLanguage] = useState<WritingLanguage>(() => getLocale() === "en" ? "en" : "zh-CN");
   const [draft, setDraft] = useState("");
   const [reasoningEnabled, setReasoningEnabled] = useState<boolean>(readSavedReasoningEnabled);
   const [referenceOverride, setReferenceOverride] = useState<{
@@ -104,6 +116,11 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
     : undefined);
   const [submittedTurnId, setSubmittedTurnId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [trialDialogOpen, setTrialDialogOpen] = useState(false);
+  const [trialErrorBanner, setTrialErrorBanner] = useState<string | null>(null);
+  const [endingOptions, setEndingOptions] = useState<BookEndingOption[]>([]);
+  const [endingOptionsNote, setEndingOptionsNote] = useState<string | null>(null);
+  const [endingOptionsError, setEndingOptionsError] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const followBottomRef = useRef(true);
 
@@ -134,7 +151,11 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
       return response.data;
     },
     enabled: Boolean(sessionId),
-    refetchInterval: query => (query.state.data?.turns.some(turn => turn.status === "running") ? 1500 : false),
+    refetchInterval: query => {
+      const hasRunningTurn = query.state.data?.turns.some(turn => turn.status === "running");
+      const hasRunningTrial = query.state.data?.trialScenes?.some(scene => scene.status === "running");
+      return hasRunningTurn || hasRunningTrial ? 1500 : false;
+    },
     retry: false,
   });
 
@@ -206,7 +227,7 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
       const response = await sendBookOpeningMessage(sessionId, {
         requestId: randomId("turn"),
         requestText,
-        writingLanguage: state?.brief?.writingLanguage ?? getLocale(),
+        writingLanguage: state?.brief?.writingLanguage ?? initialWritingLanguage,
         reasoningEnabled,
         referenceBookAnalysisId: effectiveRefAnalysisId || null,
         referenceClosenessMode: effectiveRefAnalysisId ? referenceClosenessMode : undefined,
@@ -236,6 +257,109 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const createTrialMutation = useMutation({
+    mutationFn: async (input: Omit<CreateBookOpeningTrialSceneInput, "requestId">) => {
+      const response = await createBookOpeningTrialScene(sessionId, {
+        ...input,
+        requestId: randomId("trial"),
+      });
+      if (!response.success || !response.data) {
+        throw new Error(response.error || uiI18n.t("bookOpeningTrialCreateFailed", { ns: "directorNext" }));
+      }
+      return response.data;
+    },
+    onSuccess: () => {
+      setTrialErrorBanner(null);
+    },
+    onError: error => {
+      setTrialErrorBanner(error instanceof Error ? error.message : uiI18n.t("bookOpeningTrialCreateFailed", { ns: "directorNext" }));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const stopTrialMutation = useMutation({
+    mutationFn: async (trialId: string) => {
+      await interruptBookOpeningTrialScene(sessionId, trialId);
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const adoptTrialMutation = useMutation({
+    mutationFn: async (trialId: string) => {
+      const response = await adoptBookOpeningTrialScene(sessionId, trialId);
+      if (!response.success || !response.data) {
+        throw new Error(response.error || uiI18n.t("bookOpeningTrialCreateFailed", { ns: "directorNext" }));
+      }
+      return response.data;
+    },
+    onSuccess: () => {
+      setTrialErrorBanner(null);
+      toast.success(uiI18n.t("bookOpeningTrialAdoptedToast", { ns: "directorNext" }));
+    },
+    onError: error => {
+      setTrialErrorBanner(error instanceof Error ? error.message : uiI18n.t("bookOpeningTrialCreateFailed", { ns: "directorNext" }));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const clearAdoptedTrialMutation = useMutation({
+    mutationFn: async () => {
+      await clearAdoptedBookOpeningTrialScene(sessionId);
+    },
+    onSuccess: () => {
+      toast.success(uiI18n.t("bookOpeningTrialClearedToast", { ns: "directorNext" }));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const deleteTrialMutation = useMutation({
+    mutationFn: async (trialId: string) => {
+      await deleteBookOpeningTrialScene(sessionId, trialId);
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const discardAllTrialsMutation = useMutation({
+    mutationFn: async () => {
+      await discardAllBookOpeningTrialScenes(sessionId);
+    },
+    onSuccess: () => {
+      setTrialErrorBanner(null);
+      toast.success(uiI18n.t("bookOpeningTrialDiscardedToast", { ns: "directorNext" }));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: sessionQueryKey });
+    },
+  });
+
+  const suggestEndingMutation = useMutation({
+    mutationFn: async (input: SuggestBookEndingOptionsInput) => {
+      const response = await suggestBookOpeningEndingOptions(sessionId, input);
+      if (!response.success || !response.data) {
+        throw new Error(response.error || uiI18n.t("bookOpeningEndingSuggestFailed", { ns: "directorNext" }));
+      }
+      return response.data;
+    },
+    onSuccess: data => {
+      setEndingOptionsError(null);
+      setEndingOptions(data.options);
+      setEndingOptionsNote(data.note ?? null);
+    },
+    onError: error => {
+      setEndingOptionsError(error instanceof Error ? error.message : uiI18n.t("bookOpeningEndingSuggestFailed", { ns: "directorNext" }));
     },
   });
 
@@ -620,8 +744,25 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
           missingNotes={state?.missingNotes ?? []}
           launchedNovelId={state?.launchedNovelId ?? null}
           launchedTitle={state?.launchedTitle ?? null}
+          trialCount={state?.trialScenes?.filter(scene => scene.status === "completed").length ?? 0}
+          adoptedTrialPreference={state?.adoptedTrialPreference ?? null}
+          endingOptions={endingOptions}
+          endingOptionsNote={endingOptionsNote}
+          endingOptionsError={endingOptionsError}
+          isSuggestingEndings={suggestEndingMutation.isPending}
           isBusy={isBusy}
           isLaunching={launchMutation.isPending}
+          onSuggestEndingOptions={input => {
+            if (!requireCreationSetup()) return;
+            setEndingOptionsError(null);
+            suggestEndingMutation.mutate(input);
+          }}
+          onOpenTrialDialog={() => {
+            if (!requireCreationSetup()) return;
+            setTrialErrorBanner(null);
+            setTrialDialogOpen(true);
+          }}
+          onClearAdoptedTrial={() => clearAdoptedTrialMutation.mutate()}
           onLaunch={overrides => {
             if (!requireCreationSetup()) return;
             launchMutation.mutate({
@@ -632,6 +773,33 @@ function BookOpeningSession({ sessionId }: { sessionId: string }) {
           }}
         />
       </div>
+
+      {visibleBrief && !state?.launchedNovelId ? (
+        <BookOpeningTrialDialog
+          open={trialDialogOpen}
+          onOpenChange={setTrialDialogOpen}
+          sessionId={sessionId}
+          brief={visibleBrief}
+          trialScenes={state?.trialScenes ?? []}
+          adoptedTrialPreference={state?.adoptedTrialPreference ?? null}
+          reasoningEnabled={reasoningEnabled}
+          isCreating={createTrialMutation.isPending}
+          isMutating={
+            adoptTrialMutation.isPending
+            || clearAdoptedTrialMutation.isPending
+            || deleteTrialMutation.isPending
+            || discardAllTrialsMutation.isPending
+          }
+          errorMessage={trialErrorBanner}
+          onCreateTrial={input => createTrialMutation.mutate(input)}
+          onStopTrial={trialId => stopTrialMutation.mutate(trialId)}
+          onAdoptTrial={trialId => adoptTrialMutation.mutate(trialId)}
+          onClearAdoption={() => clearAdoptedTrialMutation.mutate()}
+          onDeleteTrial={trialId => deleteTrialMutation.mutate(trialId)}
+          onDiscardAllTrials={() => discardAllTrialsMutation.mutate()}
+          onRefreshSession={sessionQuery.refetch}
+        />
+      ) : null}
     </div>
   );
 }

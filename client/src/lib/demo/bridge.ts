@@ -1,3 +1,4 @@
+import gatewayMessages from "../../i18n/locales/zh-CN/features/demo/gateway.ts";
 import { demoModelError } from "./presentation.ts";
 import { demoVisitorId } from "../demoSession.ts";
 import { normalizeDemoProfile, sameModelProfile, type DemoModelProfile, type TabModel } from "./model.ts";
@@ -68,6 +69,10 @@ const KNOWN_ERROR_MESSAGES: Record<string, { message: string; key: string }> = {
   DEMO_HOSTED_QUOTA_EXHAUSTED: {
     message: "今日内置体验额度已用完，请切换到自己的 API Key 继续创作，或下载免费桌面版。",
     key: "demo:hostedQuotaExhausted",
+  },
+  DEMO_HOSTED_TOKEN_QUOTA_EXHAUSTED: {
+    message: "今日内置体验 Token 额度不足（次数虽有剩余），请切换到自己的 API Key 继续创作，或等待次日 00:00 重置。",
+    key: "demo:hostedTokenQuotaExhausted",
   },
   DEMO_HOSTED_HOURLY_LIMIT: {
     message: "当前时段免费体验人数较多，请稍后重试，或切换到自己的 API Key 继续创作。",
@@ -149,6 +154,10 @@ async function request<T>(visitorId: string, signal: AbortSignal, suffix: string
       const known = KNOWN_ERROR_MESSAGES[errorCode];
       throw new DemoModelError(response.status, known.message, { key: known.key, fallback: known.message }, errorCode);
     }
+    if (errorCode && Object.hasOwn(gatewayMessages, errorCode)) {
+      const fallback = gatewayMessages[errorCode as keyof typeof gatewayMessages];
+      throw new DemoModelError(response.status, fallback, { key: "demo:gateway." + errorCode, fallback }, errorCode);
+    }
     const messages: Record<number, string> = {
       400: "模型设置未通过校验。请核对接口地址、模型 ID 和上下文长度。",
       401: "体验会话已到期，请刷新页面重新进入。",
@@ -176,7 +185,7 @@ function registration(value: ProfileResponse): RegisteredModel | null {
   const mode = value.mode === "hosted" || value.mode === "byok" ? value.mode : undefined;
   return {
     ...(mode ? { mode } : {}),
-    profile: normalizeDemoProfile(value.profile),
+    profile: normalizeDemoProfile(value.profile, { skipWhitelist: mode === "hosted" }),
     profileVersion: value.profileVersion,
     ...(feedback ? { feedback } : {}),
   };

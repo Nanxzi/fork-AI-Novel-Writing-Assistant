@@ -13,7 +13,8 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
   { key: "novel.director.cast_dialogue@v1", load: () => require("../prompts/novel/character/castReviewDialogue.prompt").castReviewDialoguePrompt as UnknownPromptAsset },
   { key: "novel.director.character_profile_dialogue@v2", load: () => require("../prompts/novel/character/characterProfileDialogue.prompt").characterProfileDialoguePrompt as UnknownPromptAsset },
   { key: "novel.director.character_profile_impact@v1", load: () => require("../prompts/novel/character/characterProfileImpact.prompt").characterProfileImpactPrompt as UnknownPromptAsset },
-  { key: "novel.director.final_inspection@v1", load: () => require("../prompts/novel/finalReview/inspection.prompt").finalInspectionPrompt as UnknownPromptAsset },
+  { key: "novel.director.final_inspection@v3", load: () => require("../prompts/novel/finalReview/inspection.prompt").finalInspectionPrompt as UnknownPromptAsset },
+  { key: "novel.director.batch_stage_summary@v2", load: () => require("../prompts/novel/director/batchStageSummary.prompt").batchStageSummaryPrompt as UnknownPromptAsset },
   { key: "novel.volume.summary_emphasis@v1", load: () => require("../prompts/novel/volume/summaryEmphasis.prompt").volumeSummaryEmphasisPrompt as UnknownPromptAsset },
   { key: "novel.director.prose_dialogue@v1", load: () => require("../prompts/novel/proseReview/dialogue.prompt").proseReviewDialoguePrompt as UnknownPromptAsset },
   { key: "novel.director.chapter_dialogue@v1", load: () => require("../prompts/novel/chapterReview/dialogue.prompt").chapterReviewDialoguePrompt as UnknownPromptAsset },
@@ -99,7 +100,7 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/agent/runtime.prompts").runtimeSetupIdeationPrompt as UnknownPromptAsset,
   },
   {
-    key: "audit.chapter.full@v2",
+    key: "audit.chapter.full@v3",
     load: () => require("../prompts/audit/audit.prompts").auditChapterPrompt as UnknownPromptAsset,
   },
   {
@@ -109,6 +110,10 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
   {
     key: "bookAnalysis.source.note@v1",
     load: () => require("../prompts/bookAnalysis/bookAnalysis.prompts").bookAnalysisSourceNotePrompt as UnknownPromptAsset,
+  },
+  {
+    key: "bookAnalysis.source.merge@v1",
+    load: () => require("../prompts/bookAnalysis/bookAnalysis.prompts").bookAnalysisSourceNoteMergePrompt as UnknownPromptAsset,
   },
   {
     key: "bookAnalysis.section.generate@v1",
@@ -271,6 +276,10 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/directorPlanning.prompts").directorDirectionPairPrompt as UnknownPromptAsset,
   },
   {
+    key: "novel.director.direction_contrast_audit@v1",
+    load: () => require("../prompts/novel/directorPlanning.prompts").directorDirectionContrastAuditPrompt as UnknownPromptAsset,
+  },
+  {
     key: "novel.director.candidates@v3",
     load: () => require("../prompts/novel/directorPlanning.prompts").directorCandidatePrompt as UnknownPromptAsset,
   },
@@ -279,7 +288,7 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/directorPlanning.prompts").directorCandidatePatchPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.director.book_contract@v1",
+    key: "novel.director.book_contract@v4",
     load: () => require("../prompts/novel/directorPlanning.prompts").directorBookContractPrompt as UnknownPromptAsset,
   },
   {
@@ -299,7 +308,7 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/directorManualEditImpact.prompts").directorManualEditImpactPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.director.book_edit_agent@v1",
+    key: "novel.director.book_edit_agent@v5",
     load: () => require("../prompts/novel/director/bookEditAgent.prompt").bookEditAgentPrompt as UnknownPromptAsset,
   },
   {
@@ -311,15 +320,27 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/director/bookOpeningAgent.prompt").bookOpeningAgentPrompt as UnknownPromptAsset,
   },
   {
+    key: "novel.director.book_opening_trial_scene@v1",
+    load: () => require("../prompts/novel/director/bookOpeningTrialScene.prompt").bookOpeningTrialScenePrompt as UnknownPromptAsset,
+  },
+  {
+    key: "novel.director.book_goal.organize@v1",
+    load: () => require("../prompts/novel/director/bookGoalOrganize.prompt").bookGoalOrganizePrompt as UnknownPromptAsset,
+  },
+  {
+    key: "novel.director.book_ending_options@v3",
+    load: () => require("../prompts/novel/director/bookEndingOptions.prompt").bookEndingOptionsPrompt as UnknownPromptAsset,
+  },
+  {
     key: "director.state_proposal_resolution@v2",
     load: () => require("../prompts/novel/directorStateProposalResolution.prompts").directorStateProposalResolutionPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.story_macro.decomposition@v1",
+    key: "novel.story_macro.decomposition@v2",
     load: () => require("../prompts/novel/storyMacro.prompts").storyMacroDecompositionPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.story_macro.field_regeneration@v1",
+    key: "novel.story_macro.field_regeneration@v2",
     load: () => require("../prompts/novel/storyMacro.prompts").storyMacroFieldRegenerationPrompt as UnknownPromptAsset,
   },
   {
@@ -371,36 +392,48 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/character/characterConversation.prompts").characterConversationTurnPrompt as UnknownPromptAsset,
   },
   {
+    key: "character.conversation.reply@v1",
+    load: () => require("../prompts/character/characterConversation.prompts").characterConversationReplyPrompt as UnknownPromptAsset,
+  },
+  {
+    key: "character.conversation.influence@v1",
+    load: () => require("../prompts/character/characterConversation.prompts").characterConversationInfluenceEvalPrompt as UnknownPromptAsset,
+  },
+  {
     key: "title.generation@v2",
     load: () => require("../prompts/helper/titleGeneration.prompt").titleGenerationPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.strategy@v2",
+    key: "novel.volume.strategy@v5",
     load: () => require("../prompts/novel/volume/strategy.prompts").createVolumeStrategyPrompt() as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.strategy.critique@v1",
+    key: "novel.volume.strategy.critique@v5",
     load: () => require("../prompts/novel/volume/strategy.prompts").volumeStrategyCritiquePrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.skeleton@v3",
+    key: "novel.volume.skeleton@v6",
     load: () => require("../prompts/novel/volume/skeleton.prompts").createVolumeSkeletonPrompt(1) as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.beat_sheet@v3",
+    key: "novel.volume.beat_sheet@v4",
     load: () => require("../prompts/novel/volume/beatSheet.prompts").volumeBeatSheetPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.chapter_list@v9",
+    key: "novel.volume.chapter_list@v11",
     load: () => require("../prompts/novel/volume/chapterList.prompts").createVolumeChapterListPrompt(1) as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.chapter_list@v10",
+    key: "novel.volume.chapter_list@v12",
     load: () => require("../prompts/novel/volume/chapterList.prompts").createVolumeChapterListPrompt({targetChapterCount:1,characterIds:[]}) as UnknownPromptAsset,
   },
   {
     key: "novel.volume.chapter_title_repair@v1",
     load: () => require("../prompts/novel/volume/chapterTitleRepair.prompt").chapterTitleRepairPrompt as UnknownPromptAsset,
+  },
+  {
+    key: "novel.volume.chapter_title_polish@v1",
+    load: () => require("../prompts/novel/volume/chapterTitlePolish.prompt").chapterTitlePolishPrompt as UnknownPromptAsset,
   },
   {
     key: "novel.volume.chapter_purpose@v3",
@@ -411,11 +444,11 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/volume/chapterDetail.prompts").volumeChapterBoundaryPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.chapter_task_sheet@v4",
+    key: "novel.volume.chapter_task_sheet@v6",
     load: () => require("../prompts/novel/volume/chapterDetail.prompts").volumeChapterTaskSheetPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.volume.chapter_execution_contract@v5",
+    key: "novel.volume.chapter_execution_contract@v6",
     load: () => require("../prompts/novel/volume/chapterDetail.prompts").volumeChapterExecutionContractPrompt as UnknownPromptAsset,
   },
   {
@@ -495,7 +528,7 @@ export const promptAssetLoaderEntries: PromptAssetLoaderEntry[] = [
     load: () => require("../prompts/novel/review.prompts").chapterSummaryPrompt as UnknownPromptAsset,
   },
   {
-    key: "novel.chapter.writer@v10",
+    key: "novel.chapter.writer@v11",
     load: () => require("../prompts/novel/chapterWriter.prompts").chapterWriterPrompt as UnknownPromptAsset,
   },
   {

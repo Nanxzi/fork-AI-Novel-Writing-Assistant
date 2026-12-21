@@ -2,6 +2,7 @@ import { AppError } from "../../../../middleware/errorHandler";
 import {assertLegacyTaskExecution} from "../../../../modules/novel/director-routing";
 import { prisma } from "../../../../db/prisma";
 import { NovelWorkflowService } from "../../workflow/NovelWorkflowService";
+import type { TaskWriteGuard } from "../../workflow/NovelWorkflowStoreService";
 import { DirectorCommandInterpreter } from "./DirectorCommandInterpreter";
 import { DirectorCommandService } from "./DirectorCommandService";
 import type { DirectorCommandPayload } from "./DirectorCommandServiceHelpers";
@@ -29,9 +30,10 @@ export class DirectorCommandExecutor {
     commandService?: DirectorCommandService;
     interpreter?: DirectorCommandInterpreter;
     stateStore?: DirectorStateStore;
+    taskWriteGuard?: TaskWriteGuard;
   } = {}) {
-    this.directorService = deps.directorService ?? new NovelDirectorService();
-    this.workflowService = deps.workflowService ?? new NovelWorkflowService();
+    this.directorService = deps.directorService ?? new NovelDirectorService({ taskWriteGuard: deps.taskWriteGuard });
+    this.workflowService = deps.workflowService ?? new NovelWorkflowService(deps.taskWriteGuard);
     this.commandService = deps.commandService ?? new DirectorCommandService(this.workflowService);
     this.interpreter = deps.interpreter ?? new DirectorCommandInterpreter();
     this.stateStore = deps.stateStore ?? new DirectorStateStore();
@@ -40,7 +42,7 @@ export class DirectorCommandExecutor {
   async execute(commandId: string, options: {openingOnly?: boolean} = {}): Promise<DirectorCommandExecutionOutcome> {
     const command = await this.commandService.getCommandById(commandId);
     if (!command) {
-      throw new AppError("Director command not found.", 404);
+      throw new AppError("Director command not found.", 404, { uiMessage: { key: "serviceErrors:directorCommandNotFound" } });
     }
     await assertLegacyTaskExecution(command.taskId, command.commandType, options.openingOnly === true);
     const payload = this.commandService.parseCommandPayload(command);
@@ -56,7 +58,7 @@ export class DirectorCommandExecutor {
     const pipelineCommand = this.interpreter.interpret(command, payload);
     const state = await this.stateStore.readTaskState(pipelineCommand.taskId);
     if (!state) {
-      throw new AppError("Director workflow task not found.", 404);
+      throw new AppError("Director workflow task not found.", 404, { uiMessage: { key: "serviceErrors:directorWorkflowTaskNotFound" } });
     }
     await this.stateStore.recordPipelineDispatch({
       taskId: pipelineCommand.taskId,
@@ -66,6 +68,8 @@ export class DirectorCommandExecutor {
       summary: "导演任务已进入单轨执行管线。",
     });
 
+    // The V2 opening adapter checks the lease before persisting failures.
+    const failureOwner = options.openingOnly ? "opening_command" : "workflow";
     switch (pipelineCommand.intent) {
       case "cancel":
         await new DirectorTaskStateWriter(this.workflowService).markCancelled(pipelineCommand.taskId);
@@ -73,12 +77,12 @@ export class DirectorCommandExecutor {
       case "generate_candidates": {
         const request = pipelineCommand.payload.candidatesRequest;
         if (!request) {
-          throw new AppError("Director candidate generation payload is missing.", 400);
+          throw new AppError("Director candidate generation payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorCandidateGenerationPayloadIsMissing" } });
         }
         const result = await this.directorService.generateCandidates({
           ...request,
           workflowTaskId: pipelineCommand.taskId,
-        });
+        }, failureOwner);
         await this.recordCommandResult(pipelineCommand.taskId, pipelineCommand.id, result, {
           batches: [result.batch],
           candidateStage: null,
@@ -88,12 +92,12 @@ export class DirectorCommandExecutor {
       case "refine_candidates": {
         const request = pipelineCommand.payload.refinementRequest;
         if (!request) {
-          throw new AppError("Director candidate refinement payload is missing.", 400);
+          throw new AppError("Director candidate refinement payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorCandidateRefinementPayloadIsMissing" } });
         }
         const result = await this.directorService.refineCandidates({
           ...request,
           workflowTaskId: pipelineCommand.taskId,
-        });
+        }, failureOwner);
         await this.recordCommandResult(pipelineCommand.taskId, pipelineCommand.id, result, {
           batches: request.previousBatches.concat(result.batch),
           candidateStage: null,
@@ -103,12 +107,12 @@ export class DirectorCommandExecutor {
       case "patch_candidate": {
         const request = pipelineCommand.payload.candidatePatchRequest;
         if (!request) {
-          throw new AppError("Director candidate patch payload is missing.", 400);
+          throw new AppError("Director candidate patch payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorCandidatePatchPayloadIsMissing" } });
         }
         const result = await this.directorService.patchCandidate({
           ...request,
           workflowTaskId: pipelineCommand.taskId,
-        });
+        }, failureOwner);
         const nextBatches = request.previousBatches.some((batch) => batch.id === result.batch.id)
           ? request.previousBatches.map((batch) => (batch.id === result.batch.id ? result.batch : batch))
           : request.previousBatches.concat(result.batch);
@@ -121,12 +125,12 @@ export class DirectorCommandExecutor {
       case "refine_titles": {
         const request = pipelineCommand.payload.titleRefineRequest;
         if (!request) {
-          throw new AppError("Director title refinement payload is missing.", 400);
+          throw new AppError("Director title refinement payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorTitleRefinementPayloadIsMissing" } });
         }
         const result = await this.directorService.refineCandidateTitleOptions({
           ...request,
           workflowTaskId: pipelineCommand.taskId,
-        });
+        }, failureOwner);
         const nextBatches = request.previousBatches.some((batch) => batch.id === result.batch.id)
           ? request.previousBatches.map((batch) => (batch.id === result.batch.id ? result.batch : batch))
           : request.previousBatches.concat(result.batch);
@@ -138,7 +142,7 @@ export class DirectorCommandExecutor {
       }
       case "confirm_candidate":
         if (!pipelineCommand.payload.confirmRequest) {
-          throw new AppError("Director confirm command payload is missing.", 400);
+          throw new AppError("Director confirm command payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorConfirmCommandPayloadIsMissing" } });
         }
         await this.directorService.confirmCandidate({
           ...pipelineCommand.payload.confirmRequest,
@@ -148,7 +152,7 @@ export class DirectorCommandExecutor {
       case "takeover": {
         const request = pipelineCommand.takeoverRequest;
         if (!request) {
-          throw new AppError("Director takeover command payload is missing.", 400);
+          throw new AppError("Director takeover command payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorTakeoverCommandPayloadIsMissing" } });
         }
         await this.directorService.startTakeover(request, {
           workflowTaskId: pipelineCommand.taskId,
@@ -163,7 +167,7 @@ export class DirectorCommandExecutor {
       case "policy_update": {
         const request = pipelineCommand.payload.policyUpdateRequest;
         if (!request) {
-          throw new AppError("Director policy update payload is missing.", 400);
+          throw new AppError("Director policy update payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorPolicyUpdatePayloadIsMissing" } });
         }
         const snapshot = await this.directorService.updateRuntimePolicy(pipelineCommand.taskId, {
           mode: request.mode,
@@ -179,7 +183,7 @@ export class DirectorCommandExecutor {
       case "workspace_analysis": {
         const request = pipelineCommand.payload.workspaceAnalysisRequest;
         if (!request?.novelId) {
-          throw new AppError("Director workspace analysis payload is missing.", 400);
+          throw new AppError("Director workspace analysis payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorWorkspaceAnalysisPayloadIsMissing" } });
         }
         const analysis = await this.directorService.analyzeRuntimeWorkspace(request.novelId, {
           workflowTaskId: request.workflowTaskId ?? pipelineCommand.taskId,
@@ -191,7 +195,7 @@ export class DirectorCommandExecutor {
       case "manual_edit_impact": {
         const request = pipelineCommand.payload.manualEditImpactRequest;
         if (!request?.novelId) {
-          throw new AppError("Director manual edit impact payload is missing.", 400);
+          throw new AppError("Director manual edit impact payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorManualEditImpactPayloadIsMissing" } });
         }
         const impact = await this.directorService.evaluateManualEditImpact(request.novelId, {
           workflowTaskId: request.workflowTaskId ?? pipelineCommand.taskId,
@@ -204,7 +208,7 @@ export class DirectorCommandExecutor {
       case "calibrate_step": {
         const request = pipelineCommand.payload.stepCalibrationRequest;
         if (!request) {
-          throw new AppError("Director step calibration payload is missing.", 400);
+          throw new AppError("Director step calibration payload is missing.", 400, { uiMessage: { key: "serviceErrors:directorStepCalibrationPayloadIsMissing" } });
         }
         const result = await this.directorService.calibrateStep(pipelineCommand.taskId, request);
         await this.recordCommandResult(pipelineCommand.taskId, pipelineCommand.id, { calibration: result });
@@ -230,7 +234,7 @@ export class DirectorCommandExecutor {
         return this.resolveCommandOutcome(pipelineCommand.taskId);
       }
       default:
-        throw new AppError(`Unsupported director command type: ${pipelineCommand.intent}`, 400);
+        throw new AppError(`Unsupported director command type: ${pipelineCommand.intent}`, 400, { uiMessage: { key: "serviceErrors:unsupportedDirectorCommandType", params: { value: String(pipelineCommand.intent) } } });
     }
   }
 
@@ -254,7 +258,7 @@ export class DirectorCommandExecutor {
     statePatch: Partial<DirectorTaskRunState> = {},
     candidateSelectionReady = false,
   ): Promise<void> {
-    const currentState = await new DirectorStateReader().readTaskStateById(taskId).catch(() => null);
+    const currentState = await new DirectorStateReader().readTaskStateById(taskId);
     if (!currentState) {
       return;
     }
@@ -282,6 +286,6 @@ export class DirectorCommandExecutor {
           }
           : {}),
         heartbeatAt: new Date(),
-    }).catch(() => null);
+    });
   }
 }

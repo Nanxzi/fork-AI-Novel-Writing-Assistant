@@ -3,6 +3,7 @@ export type DisplayPair = readonly [zh: string, en: string];
 export const shortDescriptions: Readonly<Record<string, DisplayPair>> = {
   "novel.volume.summary_emphasis":["标出卷纲冲突与转折","Highlight volume conflicts and turning points"],
   "novel.volume.chapter_title_repair":["调整同卷中过于相似的章名","Revise similar chapter titles within a volume"],
+  "novel.volume.chapter_title_polish":["润色章节标题","Polish chapter titles"],
   "novel.director.cast_dialogue":["导演角色阵容讨论","Discuss the director's character cast"],
   "novel.director.character_profile_dialogue":["角色资料编辑","Edit character profiles"],
   "novel.director.character_profile_impact":["角色资料改动影响分析","Assess character profile changes"],
@@ -53,9 +54,12 @@ export const shortDescriptions: Readonly<Record<string, DisplayPair>> = {
   "novel.director.manual_edit_impact":["手动改动影响评估","Manual edit impact assessment"],
   "novel.director.candidates":["开书方案展开","Develop book proposals"],
   "novel.director.direction_pair":["开书方向构思","Explore book directions"],
+  "novel.director.direction_contrast_audit":["开书方向差异复核","Audit direction contrast"],
   "novel.director.candidate_titles":["开书候选书名","Suggest book titles"],
   "novel.story_macro.decomposition":["规划全书主线","Plan the book's central storyline"],
   "novel.director.book_contract":["确定全书创作约定","Define the book's writing agreement"],
+  "novel.director.book_goal.organize":["整理全书目标","Organize whole-book goal"],
+  "novel.director.book_ending_options":["推荐全书结局方向","Recommend story-grounded ending options"],
   "novel.world.generate_from_theme":["生成全书世界设定","Create the book's worldbuilding"],
   "novel.payoff_ledger.sync":["更新伏笔账本","Update the setup and payoff ledger"],
   "storyWorldSlice.generate":["提取所需世界片段","Extract relevant worldbuilding"],
@@ -78,6 +82,7 @@ export const shortDescriptions: Readonly<Record<string, DisplayPair>> = {
 
 export const descriptions: Readonly<Record<string, DisplayPair>> = {
   "novel.director.direction_pair":["从同一个开书想法拟定两条故事路线，调整它们在哪些地方拉开差异，以及怎样一句话说清选择。","Develops two story directions from one idea, clarifies their differences and explains each choice in one sentence."],
+  "novel.director.direction_contrast_audit":["独立判断两条开书方向是否只是近义改写或可合并成同一本书，并在过度相似时给出定向重写指令。","Audits whether two opening directions are merely paraphrases or mergeable into one book, and returns targeted rewrite instructions when they overlap."],
   "novel.director.candidates":["把两条已定方向分别展开成完整方案，调整主角选择、核心冲突、开篇和后续推进的差别。","Develops two chosen directions into full proposals, with distinct protagonist choices, central conflicts, openings and story progression."],
   "novel.director.candidate_titles":["调整自动导演为开书候选取名的方法、书名风格示例和首选标准，用于首次起名和重做标题组。","Sets the director's naming approach, title style examples and selection criteria for initial and regenerated title suggestions."],
   "novel.chapter.writer":["根据章节任务、角色状态、世界规则和风格约束生成章节正文。","Writes a chapter using its task, character states, world rules and style constraints."],

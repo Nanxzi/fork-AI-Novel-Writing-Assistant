@@ -1,3 +1,4 @@
+import { AppError } from "../../middleware/errorHandler";
 import type { AuditReport, QualityScore, ReviewIssue } from "@ai-novel/shared/types/novel";
 import type { GenerationContextPackage } from "@ai-novel/shared/types/chapterRuntime";
 import { readChapterQualityDebtDetails } from "@ai-novel/shared/types/chapterQualityLoop";
@@ -64,6 +65,12 @@ export class NovelCoreReviewService {
     if (!chapter) {
       throw new Error("章节不存在");
     }
+    if (options.focusRequest?.trim() && !(options.content ?? chapter.content)?.trim()) {
+      throw new AppError("请先保存正文再进行专项审查。", 400, {
+        code: "FOCUSED_REVIEW_EMPTY",
+        uiMessage: { key: "chapterEditor:focusedReviewSaveFirst" },
+      });
+    }
 
     const review = await this.reviewChapterWithAudit(
       chapter.novel.title,
@@ -73,6 +80,15 @@ export class NovelCoreReviewService {
       novelId,
       chapterId,
     );
+
+    // 专项审查服务于作者判断和后续手动编辑，以只读方式返回建议，不改动审校报告、未决冲突、伏笔台账或质量门禁。
+    if (options.focusRequest?.trim()) {
+      return {
+        ...review,
+        qualityAssessment: null,
+        replanRecommendation: null,
+      };
+    }
 
     const replanRecommendation = plannerService.buildReplanRecommendation({
       auditReports: review.auditReports ?? [],
@@ -166,8 +182,10 @@ export class NovelCoreReviewService {
     options: ReviewOptions = {},
   ) {
     const contextPackage = await this.assembleAuditContextPackage(novelId, chapterId, options, "audit");
+    const isFocusedReview = Boolean(options.focusRequest?.trim());
     return auditService.auditChapter(novelId, chapterId, scope, {
       ...options,
+      ...(isFocusedReview ? { persist: false, skipPayoffLedgerSync: true } : {}),
       contextPackage,
     });
   }
@@ -313,11 +331,14 @@ export class NovelCoreReviewService {
 
     if (novelId && chapterId) {
       const contextPackage = await this.assembleAuditContextPackage(novelId, chapterId, options, "review");
+      const isFocusedReview = Boolean(options.focusRequest?.trim());
       const auditResult = await auditService.auditChapter(novelId, chapterId, "full", {
         provider: options.provider,
         model: options.model,
         temperature: options.temperature,
         content,
+        focusRequest: options.focusRequest,
+        ...(isFocusedReview ? { persist: false, skipPayoffLedgerSync: true } : {}),
         contextPackage,
       });
       return {

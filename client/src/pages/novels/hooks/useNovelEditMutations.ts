@@ -1,5 +1,11 @@
+import { actionFeedback, authorFeedback, createUiMessageError, type UiFeedback } from "../../../i18n/index.ts";
 import { useMutation, type QueryClient } from "@tanstack/react-query";
-import type { Chapter, PipelineRepairMode, PipelineRunMode, VolumePlanDocument } from "@ai-novel/shared/types/novel";
+import type {
+  Chapter,
+  PipelineRepairMode,
+  PipelineRunMode,
+  VolumePlanDocument,
+} from "@ai-novel/shared/types/novel";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import {
   createNovelChapter,
@@ -62,8 +68,8 @@ interface UseNovelEditMutationsArgs {
   setActiveTab: (value: string) => void;
   setSelectedChapterId: (value: string) => void;
   setCurrentJobId: (value: string) => void;
-  setPipelineMessage: (value: string) => void;
-  setStructuredMessage: (value: string) => void;
+  setPipelineMessage: (value: UiFeedback) => void;
+  setStructuredMessage: (value: UiFeedback) => void;
   setReviewResult: (value: ChapterReviewResult | null) => void;
   queryClient: QueryClient;
   invalidateNovelDetail: () => Promise<void>;
@@ -104,7 +110,7 @@ export function useNovelEditMutations({
       const platform = basicForm.writingPlatformPreference === "ai_recommend"
         ? (await recommendNovelWritingPlatform(id)).data?.platform
         : basicForm.writingPlatformPreference;
-      if (!platform) throw new Error("AI 未返回可用的平台建议，请重试。");
+      if (!platform) throw createUiMessageError(authorFeedback("platformMissing"));
       await updateNovelWritingPlatform(id, platform);
       return updated;
     },
@@ -143,7 +149,7 @@ export function useNovelEditMutations({
       syncToChapterExecution: true,
     }),
     onSuccess: async () => {
-      setStructuredMessage("节奏拆章已保存，章节执行区会直接使用同一批章节。");
+      setStructuredMessage(authorFeedback("breakdownSaved"));
       await syncNovelWorkflowStageSilently({
         novelId: id,
         stage: "structured_outline",
@@ -191,15 +197,19 @@ export function useNovelEditMutations({
   });
 
   const syncStructuredChaptersMutation = useMutation({
-    mutationFn: (options: StructuredSyncOptions) => syncNovelVolumeChapters(id, {
-      volumes: volumeDocument.volumes,
-      preserveContent: options.preserveContent,
-      applyDeletes: options.applyDeletes,
-    }),
+    mutationFn: (options: StructuredSyncOptions) =>
+      syncNovelVolumeChapters(id, {
+        volumes: volumeDocument.volumes,
+        preserveContent: options.preserveContent,
+        applyDeletes: options.applyDeletes,
+        ...(options.confirmedDestructiveTargets !== undefined
+          ? { confirmedDestructiveTargets: options.confirmedDestructiveTargets }
+          : {}),
+      }),
     onSuccess: async (response) => {
       const preview = response.data;
       setStructuredMessage(
-        `连接修复完成：新增 ${preview?.createCount ?? 0}，更新 ${preview?.updateCount ?? 0}，删除 ${preview?.deleteCount ?? 0}。`,
+        authorFeedback("linksFixed", { added: preview?.createCount ?? 0, updated: preview?.updateCount ?? 0, removed: preview?.deleteCount ?? 0 }),
       );
       await syncNovelWorkflowStageSilently({
         novelId: id,
@@ -212,7 +222,7 @@ export function useNovelEditMutations({
       await invalidateNovelDetail();
     },
     onError: (error) => {
-      const message = error instanceof Error ? error.message : "章节同步失败。";
+      const message = error instanceof Error ? error : authorFeedback("syncFailed");
       setStructuredMessage(message);
     },
   });
@@ -247,11 +257,11 @@ export function useNovelEditMutations({
       if (selectedChapterId === chapterId) {
         setSelectedChapterId(fallbackChapter?.id ?? "");
       }
-      setPipelineMessage("已移除未开始的空白章节。");
+      setPipelineMessage(authorFeedback("blankRemoved"));
       await invalidateNovelDetail();
     },
     onError: (error) => {
-      setPipelineMessage(error instanceof Error ? error.message : "移除章节失败，请稍后重试。");
+      setPipelineMessage(error instanceof Error ? error : authorFeedback("removeFailed"));
     },
   });
 
@@ -275,7 +285,7 @@ export function useNovelEditMutations({
       if (response.data?.id) {
         setCurrentJobId(response.data.id);
       }
-      setPipelineMessage(response.message ?? "Pipeline started.");
+      setPipelineMessage(actionFeedback(response, authorFeedback("pipelineStarted")));
       await syncNovelWorkflowStageSilently({
         novelId: id,
         stage: "quality_repair",
@@ -295,7 +305,7 @@ export function useNovelEditMutations({
       }),
     onSuccess: async (response) => {
       setReviewResult(response.data ?? null);
-      setPipelineMessage("Chapter reviewed.");
+      setPipelineMessage(authorFeedback("chapterReviewed"));
       await syncNovelWorkflowStageSilently({
         novelId: id,
         stage: "quality_repair",
@@ -315,7 +325,7 @@ export function useNovelEditMutations({
         temperature: llm.temperature,
       }),
     onSuccess: async () => {
-      setPipelineMessage("Chapter hook generated.");
+      setPipelineMessage(authorFeedback("hookReady"));
       await syncNovelWorkflowStageSilently({
         novelId: id,
         stage: "chapter_execution",

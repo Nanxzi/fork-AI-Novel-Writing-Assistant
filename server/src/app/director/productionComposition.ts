@@ -12,6 +12,10 @@ import { createProductionStepRegistry, directorProductionPlan, createStoryMacroS
   createChapterRouteWindowStepHandler, createVolumeChapterListStepHandler, createChapterDetailBundleStepHandler, createExecutionContractSyncStepHandler, createChapterBatchStepHandler,
   resolveChapterQualityReports, PrismaEventLog, artifactContentHash, inferExistingAssets, type DirectorNextServiceOptions } from "../../modules/director";
 import { StoryMacroPlanService } from "../../services/novel/storyMacro/StoryMacroPlanService";
+import {
+  formatBookMechanicsSummary,
+  formatBookRoadmapSummary,
+} from "../../services/novel/storyMacro/storyMacroPlanSchema";
 import { BookContractGenerationService } from "../../services/novel/bookContract";
 import { BookContractService } from "../../services/novel/BookContractService";
 import { WorldContextGateway } from "../../services/novel/worldContext/WorldContextGateway";
@@ -23,7 +27,7 @@ import { generateAutoCharacterCastDraft, appendCharacterCastOptionsDraft } from 
 import { NovelCorePipelineService } from "../../services/novel/novelCorePipelineService";
 import {buildDirectorCompletionProfile} from "@ai-novel/shared/types/directorCompletion";
 import { DIRECTOR_ISSUE_CATALOG_BY_CODE, DIRECTOR_ISSUE_CODES, DIRECTOR_ISSUE_POLICY_PRESETS, directorIssuePolicySchema, type DirectorIssuePolicy } from "@ai-novel/shared/types/directorIssue";
-import { requireLaunch, modelOptions, bookContractInput, targetVolume, executionWindow, readExecutionWindow } from "./productionInputs";
+import { requireLaunch, modelOptions, bookContractInput, targetVolume, ensureExecutionWindowRoutes, readExecutionWindow } from "./productionInputs";
 import { readBatchOutcome } from "./batchOutcome";
 import {readEditedArtifact, resumeBusiness, cancelBusiness} from "./savedContent";
 import {confirmedCastForPlanning} from "./revisions/castDiscussion";
@@ -41,6 +45,8 @@ import { createKernelProductionStep, createNativeKernelRuntime, assertKernelOpen
 import {MANUAL_CHAPTER_PLAN_VERSION, readManualChapterRequest, type ManualChapterLaunchInput} from "./productionKernel/manual/contract";
 import {assertKernelStartReadiness} from "./productionKernel";
 import { drainQueuedBookEdits } from "./bookEditAgent";
+import { triggerBatchStageSummaryIfEnabled } from "./workspace/batchStageSummary";
+import type { StepHandler } from "../../modules/director";
 
 function snapshotOpeningPolicy(policy: DirectorIssuePolicy) {
   const pipelinePolicy = directorIssuePolicySchema.parse(policy);
@@ -52,6 +58,31 @@ function snapshotOpeningPolicy(policy: DirectorIssuePolicy) {
     version: "director-next-policy-v1", pipelinePolicy};
 }
 
+function withNonBlockingBatchStageSummary(handler: StepHandler): StepHandler {
+  return async (context) => {
+    const result = await handler(context);
+    const range = context.contract.chapterRange;
+    const isManualSingleChapter = Boolean(readManualChapterRequest(context.contract));
+    if (
+      !isManualSingleChapter
+      && !result.stopSignal
+      && range
+      && result.artifact?.contentRef?.startsWith("chapter_batch_closed:")
+    ) {
+      const options = modelOptions(context);
+      void triggerBatchStageSummaryIfEnabled({
+        novelId: context.contract.novelId,
+        runId: context.runId,
+        range,
+        provider: options.provider,
+        model: options.model,
+        temperature: 0.2,
+      }).catch(() => undefined);
+    }
+    return result;
+  };
+}
+
 /** Composition only: business generation remains owned by existing novel services. */
 export function createDirectorProductionOptions(): DirectorNextServiceOptions {
   const macro = new StoryMacroPlanService(), book = new BookContractService(), volumes = new NovelVolumeService();
@@ -59,8 +90,10 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
   const contentHash = artifactContentHash;
   const fullVolumeRoutes = createVolumeChapterListStepHandler({volumeService: volumes, inputProvider: async context => {
     const workspace = await volumes.getVolumes(context.contract.novelId, {hydrateCanonical:false});
+    const launch = requireLaunch(context.contract);
     return {...modelOptions(context), workspace, targetVolumeId: targetVolume(context, workspace),
-      estimatedChapterCount: requireLaunch(context.contract).estimatedChapterCount};
+      estimatedChapterCount: launch.estimatedChapterCount,
+      ...(launch.polishChapterTitles ? {polishChapterTitles: true} : {})};
   }, contentHash, onProgress: (context, progress) => events.append({
     runId: context.runId, type: "chapter_list_progress",
     payload: {controlVersion: context.control.version, progress},
@@ -69,15 +102,25 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
   const productionRoutes = createChapterRouteWindowStepHandler({volumeService: volumes, routeService,
     inputProvider: async context => {
       const workspace = await volumes.getVolumes(context.contract.novelId, {hydrateCanonical:false});
-      return {...modelOptions(context), targetVolumeId: targetVolume(context, workspace)};
+      const launch = requireLaunch(context.contract);
+      return {...modelOptions(context), targetVolumeId: targetVolume(context, workspace),
+        ...(launch.polishChapterTitles ? {polishChapterTitles: true} : {})};
     }, contentHash});
   const stepRegistry = createProductionStepRegistry(withStepUsage(withOutlineOpeningSteps({
     story_macro: createStoryMacroStepHandler({storyMacroService: macro, inputProvider: async context => ({...modelOptions(context), storyInput: requireLaunch(context.contract).storyInput}), contentHash}),
     book_contract: createBookContractStepHandler({generationService: new BookContractGenerationService(), bookContractService: book,
       inputProvider: async context => ({novelId: context.contract.novelId, ...modelOptions(context), promptInput: await bookContractInput(context, macro)}), contentHash}),
-    world_setup: createWorldSetupStepHandler({worldService: new WorldContextGateway(), inputProvider: async context => ({...modelOptions(context),
-      storyInput: requireLaunch(context.contract).storyInput, worldMode: requireLaunch(context.contract).worldMode, openingOnly: true,
-      storyMacroContext: JSON.stringify(await macro.getPlan(context.contract.novelId)), bookContractContext: JSON.stringify(await book.getByNovelId(context.contract.novelId))}), contentHash}),
+    world_setup: createWorldSetupStepHandler({worldService: new WorldContextGateway(), inputProvider: async context => {
+      const macroPlan = await macro.getPlan(context.contract.novelId);
+      const unifiedContext = [
+        formatBookMechanicsSummary(macroPlan?.constraintEngine?.mechanics),
+        formatBookRoadmapSummary(macroPlan?.constraintEngine?.roadmap),
+        macroPlan ? JSON.stringify(macroPlan) : "",
+      ].filter(Boolean).join("\n\n");
+      return {...modelOptions(context),
+        storyInput: requireLaunch(context.contract).storyInput, worldMode: requireLaunch(context.contract).worldMode, openingOnly: true,
+        storyMacroContext: unifiedContext, bookContractContext: JSON.stringify(await book.getByNovelId(context.contract.novelId))};
+    }, contentHash}),
     character_setup: createCharacterSetupStepHandler({inputProvider: async context => ({...modelOptions(context), storyInput: requireLaunch(context.contract).storyInput,
       useWorldContext: requireLaunch(context.contract).worldMode !== "skip", taskId: context.runId, entrypoint: "director_next"}),
       characterService: {readCast: async novelId => ({characters: await prisma.character.findMany({where: {novelId}}), relations: await characters.listCharacterRelations(novelId)}),
@@ -99,9 +142,11 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
       const range = context.contract.chapterRange;
       if (range) {
         const remaining = range.to-range.from+1;
+        const launch = requireLaunch(context.contract);
         await routeService.ensureRouteWindow(context.contract.novelId, range.from, {
           ...modelOptions(context), min: Math.min(3, remaining), target: Math.min(5, remaining), taskId: context.runId,
-          completionProfile: buildDirectorCompletionProfile(requireLaunch(context.contract).estimatedChapterCount),
+          completionProfile: buildDirectorCompletionProfile(launch.estimatedChapterCount),
+          ...(launch.polishChapterTitles ? {polishChapterTitles: true} : {}),
         });
       }
       const workspace = await volumes.getVolumes(context.contract.novelId, {hydrateCanonical:false});
@@ -109,7 +154,9 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
     }, contentHash}),
     volume_chapter_list: context => context.contract.chapterRange ? productionRoutes(context) : fullVolumeRoutes(context),
     chapter_detail_bundle: createChapterDetailBundleStepHandler({volumeService: volumes, inputProvider: async context => {
-      const workspace = await volumes.getVolumes(context.contract.novelId, {hydrateCanonical:false});return {...modelOptions(context), workspace, targets: executionWindow(context, workspace).targets};
+      const {workspace, targets} = await ensureExecutionWindowRoutes(context, {volumes, routeService});
+      const launch = requireLaunch(context.contract);
+      return {...modelOptions(context), workspace, targets, ...(typeof launch.defaultChapterLength === "number" ? {defaultChapterLength: launch.defaultChapterLength} : {})};
     }, resolveIssues: async (_context, reports) => resolveChapterQualityReports(reports), contentHash}),
     execution_contract_sync: createExecutionContractSyncStepHandler({volumeService: {syncVolumeChaptersWithOptions:(novelId,input,options)=>volumes.syncVolumeChaptersWithOptions(novelId,input,{...options,hydrateCanonical:false})}, chapterService: new ChapterService(), inputProvider: async context => {
       const workspace = await volumes.getVolumes(context.contract.novelId, {hydrateCanonical:false});
@@ -117,7 +164,7 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
       const approved = await matchesApprovedChapterPlans(context, window.workspace);
       return {...window, approvedPlanVersionId: approved ? window.workspace.activeVersionId ?? undefined : undefined};
     }, contentHash}),
-    chapter_batch: createKernelProductionStep({db: prisma, runtime: context => createNativeKernelRuntime(prisma, context),
+    chapter_batch: withNonBlockingBatchStageSummary(createKernelProductionStep({db: prisma, runtime: context => createNativeKernelRuntime(prisma, context),
       legacy: createChapterBatchStepHandler({pipelineService: pipeline, inputProvider: async context => {
       const input = requireLaunch(context.contract), range = context.contract.chapterRange;
       if (!range) throw new Error("正文生成缺少章节授权范围。");
@@ -140,7 +187,7 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
       const payload = event.payload as {jobId?: unknown};if (typeof payload?.jobId !== "string" || !payload.jobId) throw new Error("正文作业绑定损坏。");return payload.jobId;
     }, save: async (runId, jobId) => events.append({runId, type: "chapter_batch_job", payload: {jobId}})},
       readOutcome: readBatchOutcome, waitForPoll: () => new Promise(resolve => setTimeout(resolve, 1000)),
-      isRunActive: async runId => (await prisma.directorNextRunControl.findUnique({where: {runId}, select: {status: true}}))?.status === "running", contentHash})}),
+      isRunActive: async runId => (await prisma.directorNextRunControl.findUnique({where: {runId}, select: {status: true}}))?.status === "running", contentHash})})),
   }, volumes)));
   const manualPlan = {version: MANUAL_CHAPTER_PLAN_VERSION, externalArtifacts: ["novel_seed"],
     steps: [{...directorProductionPlan.steps.find(step => step.id === "chapter_batch")!, requires: ["novel_seed"], overwrites: [], gateable: false}]};
@@ -156,7 +203,13 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
     executionBoundary: {
       assertWritable: (novelId, tx) => assertNoCharacterRename(tx, novelId),
       beforeOpen: async (novelId, tx, contract) => {
-        const novel = await tx.novel.update({where: {id: novelId}, data: {directorEpoch: {increment: 0}},
+        const nextChapterLength = typeof contract.launchInput?.defaultChapterLength === "number"
+          ? contract.launchInput.defaultChapterLength
+          : undefined;
+        const novel = await tx.novel.update({where: {id: novelId}, data: {
+            directorEpoch: {increment: 0},
+            ...(nextChapterLength !== undefined ? {defaultChapterLength: nextChapterLength} : {}),
+          },
           select: {creativeCarryoverContractJson: true}});
         const carryoverHash = contract.launchInput?.openingCarryoverContractHash;
         if (carryoverHash !== undefined && carryoverHash !== contentHash(novel.creativeCarryoverContractJson)) {
@@ -172,7 +225,7 @@ export function createDirectorProductionOptions(): DirectorNextServiceOptions {
       beforeRetry: async (contract, tx) => {
         const epoch = readRunExecutionEpoch(JSON.stringify(contract));
         const locked = await tx.novel.updateMany({where: {id: contract.novelId, directorEpoch: epoch}, data: {directorEpoch: {increment: 0}}});
-        if (!locked.count) throw new AppError("本书创作归属已变化，请重新打开导演台。", 409);
+        if (!locked.count) throw new AppError("本书创作归属已变化，请重新打开导演台。", 409, { uiMessage: { key: "serviceErrors:theDirectorAssignedToThisBookChangedReopenTheDirector" } });
         const ref = contract.launchInput?.outlineBinding;
         if (ref) await assertOutlineReference(tx, contract.novelId, ref);
         await assertNovelDirectorVersion(contract.novelId, "v2", epoch, tx);

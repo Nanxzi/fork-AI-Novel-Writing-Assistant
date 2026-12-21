@@ -7,6 +7,11 @@ import type {
   NovelChapterSnapshot,
   NovelChapterSnapshotListItem,
   NovelSnapshotListItem,
+  NovelSnapshotPostRestoreFollowUpItem,
+  NovelSnapshotRestoreOptions,
+  NovelSnapshotRestorePreview,
+  NovelSnapshotRestoreResult,
+  NovelSnapshotRetryFollowUpsResult,
   PipelineJob,
   PipelineRepairMode,
   PipelineRunMode,
@@ -67,8 +72,53 @@ export async function createNovelSnapshot(
   return data;
 }
 
-export async function restoreNovelSnapshot(id: string, snapshotId: string) {
-  const { data } = await apiClient.post<ApiResponse<Novel>>(`/novels/${id}/snapshots/restore`, { snapshotId });
+export async function previewNovelSnapshotRestore(
+  id: string,
+  snapshotId: string,
+  options?: Pick<NovelSnapshotRestoreOptions, "preserveManualLocked" | "restoreVolumePlan">,
+) {
+  const params: Record<string, string> = {};
+  if (options?.preserveManualLocked !== undefined) {
+    params.preserveManualLocked = String(options.preserveManualLocked);
+  }
+  if (options?.restoreVolumePlan !== undefined) {
+    params.restoreVolumePlan = String(options.restoreVolumePlan);
+  }
+  const { data } = await apiClient.get<ApiResponse<NovelSnapshotRestorePreview>>(
+    `/novels/${id}/snapshots/${snapshotId}/restore-preview`,
+    { params },
+  );
+  return data;
+}
+
+export async function restoreNovelSnapshot(
+  id: string,
+  snapshotId: string,
+  options?: NovelSnapshotRestoreOptions,
+) {
+  const { data } = await apiClient.post<ApiResponse<Novel & Partial<NovelSnapshotRestoreResult>>>(
+    `/novels/${id}/snapshots/restore`,
+    { snapshotId, ...options },
+    { silentErrorStatuses: [409] },
+  );
+  return data;
+}
+
+export async function listPendingNovelSnapshotRestoreFollowUps(id: string) {
+  const { data } = await apiClient.get<ApiResponse<NovelSnapshotPostRestoreFollowUpItem[]>>(
+    `/novels/${id}/snapshots/pending-followups`,
+  );
+  return data;
+}
+
+export async function retryNovelSnapshotRestoreFollowUps(
+  id: string,
+  chapterIds?: string[],
+) {
+  const { data } = await apiClient.post<ApiResponse<NovelSnapshotRetryFollowUpsResult>>(
+    `/novels/${id}/snapshots/retry-followups`,
+    chapterIds ? { chapterIds } : {},
+  );
   return data;
 }
 

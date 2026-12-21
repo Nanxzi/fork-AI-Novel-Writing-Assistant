@@ -6,7 +6,7 @@ import { NovelWorkflowService } from "./workflow/NovelWorkflowService";
 import { NovelContinuationService } from "./NovelContinuationService";
 import { NovelVolumeService } from "./volume/NovelVolumeService";
 import { STORY_WORLD_SLICE_SCHEMA_VERSION } from "./storyWorldSlice/storyWorldSlicePersistence";
-import { ManualChapterService } from "./chapterEditor";
+import { createManualChapterService } from "./chapterEditor";
 import { listNovels } from "./catalog";
 import {
   ChapterInput,
@@ -21,18 +21,19 @@ import {
 } from "./novelCoreShared";
 import { queueRagDelete, queueRagUpsert } from "./novelCoreSupport";
 import { novelEventBus } from "../../events/publisher";
-import { readActiveManuscriptChapters, rejectLegacyManuscriptWrite } from "../../modules/novel/manuscript/application/ManuscriptIsolation";
+import { readActiveManuscriptChapters } from "../../modules/novel/manuscript/application/ManuscriptIsolation";
+import { getNovelChapterById, getNovelChapterCatalog } from "./novelChapterReadService";
 import * as novelDeletion from "./lifecycle";
 
 export class NovelCoreCrudService {
   private readonly novelContinuationService = new NovelContinuationService();
   private readonly workflowService = new NovelWorkflowService();
   private readonly volumeService = new NovelVolumeService();
-  private readonly manualChapters = new ManualChapterService(this.volumeService);
+  private readonly manualChapters = createManualChapterService(this.volumeService);
 
   private validateStoryModeSelection(primaryStoryModeId?: string | null, secondaryStoryModeId?: string | null): void {
     if (primaryStoryModeId && secondaryStoryModeId && primaryStoryModeId === secondaryStoryModeId) {
-      throw new AppError("主流派模式和副流派模式不能选择同一项。", 400);
+      throw new AppError("主流派模式和副流派模式不能选择同一项。", 400, { uiMessage: { key: "serviceErrors:chooseDifferentPrimaryAndSecondaryStoryModes" } });
     }
   }
 
@@ -45,7 +46,7 @@ export class NovelCoreCrudService {
       select: { id: true },
     });
     if (!analysis) {
-      throw new AppError("参考拆书不存在或尚未完成。", 400);
+      throw new AppError("参考拆书不存在或尚未完成。", 400, { uiMessage: { key: "serviceErrors:theReferenceAnalysisIsMissingOrIncomplete" } });
     }
   }
 
@@ -127,6 +128,7 @@ export class NovelCoreCrudService {
         referenceBookAnalysisSections: referenceBookAnalysisId ? referenceBookAnalysisSections : null,
         creativeCarryoverContractJson: input.creativeCarryoverContractJson ?? null,
         creativeCarryoverContractSchemaVersion: input.creativeCarryoverContractSchemaVersion ?? null,
+        bookGoalJson: input.bookGoalJson ?? null,
       },
     });
 
@@ -180,7 +182,7 @@ export class NovelCoreCrudService {
       },
     });
     if (!existing) {
-      throw new AppError("小说不存在。", 404);
+      throw new AppError("小说不存在。", 404, { uiMessage: { key: "serviceErrors:bookNotFound" } });
     }
 
     const nextWritingMode = input.writingMode ?? (existing.writingMode === "continuation" ? "continuation" : "original");
@@ -405,19 +407,27 @@ export class NovelCoreCrudService {
     });
   }
 
+  getChapterCatalog(novelId: string) {
+    return getNovelChapterCatalog(novelId);
+  }
+
+  getChapterById(novelId: string, chapterId: string) {
+    return getNovelChapterById(novelId, chapterId);
+  }
+
   createChapter(novelId: string, input: ChapterInput) {
-    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.createChapter(novelId, input));
+    return this.manualChapters.createChapter(novelId, input);
   }
 
   updateChapter(novelId: string, chapterId: string, input: Partial<ChapterInput>) {
-    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.updateChapter(novelId, chapterId, input));
+    return this.manualChapters.updateChapter(novelId, chapterId, input);
   }
 
   deleteChapter(novelId: string, chapterId: string) {
-    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.deleteChapter(novelId, chapterId));
+    return this.manualChapters.deleteChapter(novelId, chapterId);
   }
 
   setChapterProvenance(novelId: string, chapterId: string, input: { locked: boolean; expectedUpdatedAt?: string }) {
-    return rejectLegacyManuscriptWrite(prisma as never, novelId).then(() => this.manualChapters.setChapterProvenance(novelId, chapterId, input));
+    return this.manualChapters.setChapterProvenance(novelId, chapterId, input);
   }
 }

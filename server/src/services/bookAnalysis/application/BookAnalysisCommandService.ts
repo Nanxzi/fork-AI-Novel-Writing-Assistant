@@ -5,6 +5,7 @@ import type {
 } from "@ai-novel/shared/types/bookAnalysis";
 import { abortAnalysis } from "../generation/lifecycle";
 import { BOOK_ANALYSIS_SECTIONS } from "@ai-novel/shared/types/bookAnalysis";
+import { estimateBookAnalysisUsage } from "@ai-novel/shared/utils/bookAnalysisBudget";
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import { getManualBookAnalysisContent } from "@ai-novel/shared/utils/bookAnalysisContent";
 import { prisma } from "../../../db/prisma";
@@ -15,7 +16,10 @@ import {
   BOOK_ANALYSIS_BUDGET_EXCEEDED_CODE,
   normalizeBookAnalysisBudgetTokens,
 } from "../caching/bookAnalysis.budget";
-import { getBookAnalysisDefaultBudgetTokens, getBookAnalysisMaxConcurrentTasks } from "../shared/bookAnalysis.config";
+import {
+  getBookAnalysisConfiguredBudgetTokens,
+  getBookAnalysisMaxConcurrentTasks,
+} from "../shared/bookAnalysis.config";
 import {
   isEmptySucceededBookAnalysisSection,
   reconcileBookAnalysisResultStatus,
@@ -46,7 +50,7 @@ function normalizeBudgetInput(value: number | null | undefined): number | null {
   }
   const normalized = normalizeBookAnalysisBudgetTokens(value);
   if (normalized === null) {
-    throw new AppError("Budget tokens must be a positive number or null.", 400);
+    throw new AppError("Budget tokens must be a positive number or null.", 400, { uiMessage: { key: "serviceErrors:budgetTokensMustBeAPositiveNumberOrNull" } });
   }
   return normalized;
 }
@@ -118,10 +122,10 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status !== "queued" && analysis.status !== "running") {
-      throw new AppError("Only queued or running analyses can be resumed.", 400);
+      throw new AppError("Only queued or running analyses can be resumed.", 400, { uiMessage: { key: "serviceErrors:onlyQueuedOrRunningAnalysesCanBeResumed" } });
     }
 
     await prisma.bookAnalysis.update({
@@ -137,7 +141,7 @@ export class BookAnalysisCommandService {
 
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after resume.", 500);
+      throw new AppError("Book analysis not found after resume.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterResume" } });
     }
     return detail;
   }
@@ -157,7 +161,6 @@ export class BookAnalysisCommandService {
   }): Promise<BookAnalysisDetail> {
     const temperature = normalizeTemperature(input.temperature);
     const maxTokens = normalizeMaxTokens(input.maxTokens);
-    const budgetTokens = normalizeBookAnalysisBudgetTokens(input.budgetTokens) ?? getBookAnalysisDefaultBudgetTokens();
     const enabledSectionKeySet = buildEnabledSectionKeySet(input);
     const document = await prisma.knowledgeDocument.findUnique({
       where: { id: input.documentId },
@@ -172,16 +175,16 @@ export class BookAnalysisCommandService {
       },
     });
     if (!document) {
-      throw new AppError("Knowledge document not found.", 404);
+      throw new AppError("Knowledge document not found.", 404, { uiMessage: { key: "serviceErrors:knowledgeDocumentNotFound2" } });
     }
     if (document.status === "archived") {
-      throw new AppError("Archived knowledge documents cannot be analyzed.", 400);
+      throw new AppError("Archived knowledge documents cannot be analyzed.", 400, { uiMessage: { key: "serviceErrors:archivedKnowledgeDocumentsCannotBeAnalyzed" } });
     }
     const version = input.versionId
       ? document.versions.find((item) => item.id === input.versionId)
       : document.versions.find((item) => item.id === document.activeVersionId) ?? document.versions[0];
     if (!version) {
-      throw new AppError("Knowledge document version not found.", 400);
+      throw new AppError("Knowledge document version not found.", 400, { uiMessage: { key: "serviceErrors:knowledgeDocumentVersionNotFound" } });
     }
     const sourceRange = await this.resolveSourceRange({
       documentId: document.id,
@@ -193,14 +196,29 @@ export class BookAnalysisCommandService {
       select: { content: true },
     });
     if (!selectedSource) {
-      throw new AppError("Knowledge document version not found.", 400);
+      throw new AppError("Knowledge document version not found.", 400, { uiMessage: { key: "serviceErrors:knowledgeDocumentVersionNotFound" } });
     }
     const content = sourceRange
       ? selectedSource.content.slice(sourceRange.startOffset, sourceRange.endOffset)
       : selectedSource.content;
-    if (buildSourceSegments(content).length === 0) {
-      throw new AppError("所选范围没有可分析的原文。", 400);
+    const sourceSegments = buildSourceSegments(content);
+    if (sourceSegments.length === 0) {
+      throw new AppError("所选范围没有可分析的原文。", 400, { uiMessage: { key: "serviceErrors:theSelectedRangeContainsNoSourceTextToAnalyze" } });
     }
+    const activeSectionCount = enabledSectionKeySet
+      ? enabledSectionKeySet.size
+      : BOOK_ANALYSIS_SECTIONS.filter((section) => input.includeTimeline || section.key !== "timeline").length;
+    const budgetTokens = input.budgetTokens === null
+      ? null
+      : (
+        normalizeBookAnalysisBudgetTokens(input.budgetTokens)
+        ?? getBookAnalysisConfiguredBudgetTokens()
+        ?? estimateBookAnalysisUsage({
+          sourceCharCount: content.length,
+          sectionCount: activeSectionCount,
+          segmentCount: sourceSegments.length,
+        }).recommendedBudgetTokens
+      );
 
     const analysisId = await prisma.$transaction(async (tx) => {
       const analysis = await tx.bookAnalysis.create({
@@ -244,7 +262,7 @@ export class BookAnalysisCommandService {
     this.enqueueTask({ analysisId, kind: "full" });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after creation.", 500);
+      throw new AppError("Book analysis not found after creation.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterCreation" } });
     }
     return detail;
   }
@@ -258,10 +276,10 @@ export class BookAnalysisCommandService {
       },
     });
     if (!source) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (source.status === "archived") {
-      throw new AppError("Archived book analysis cannot be copied.", 400);
+      throw new AppError("Archived book analysis cannot be copied.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisCannotBeCopied" } });
     }
     const newAnalysisId = await prisma.$transaction(async (tx) => {
       const copied = await tx.bookAnalysis.create({
@@ -316,7 +334,7 @@ export class BookAnalysisCommandService {
     });
     const detail = await this.queryService.getAnalysisById(newAnalysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after copy.", 500);
+      throw new AppError("Book analysis not found after copy.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterCopy" } });
     }
     return detail;
   }
@@ -336,13 +354,13 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status === "archived") {
-      throw new AppError("Archived book analysis cannot be rebuilt.", 400);
+      throw new AppError("Archived book analysis cannot be rebuilt.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisCannotBeRebuilt" } });
     }
     if (analysis.status === "queued" || analysis.status === "running") {
-      throw new AppError("分析正在运行。请等本次任务结束后再重新生成小节。", 409);
+      throw new AppError("分析正在运行。请等本次任务结束后再重新生成小节。", 409, { uiMessage: { key: "serviceErrors:analysisIsRunningWaitForItToFinishBeforeRegenerating" } });
     }
     const emptySucceededSectionIds = analysis.sections
       .filter(isEmptySucceededBookAnalysisSection)
@@ -366,7 +384,7 @@ export class BookAnalysisCommandService {
         },
       });
       if (queued.count !== 1) {
-        throw new AppError("分析状态已变化。请刷新后查看当前进度。", 409);
+        throw new AppError("分析状态已变化。请刷新后查看当前进度。", 409, { uiMessage: { key: "serviceErrors:analysisStatusChangedRefreshToSeeProgress" } });
       }
       await tx.bookAnalysisSection.updateMany({
         where: {
@@ -387,7 +405,7 @@ export class BookAnalysisCommandService {
     this.enqueueTask({ analysisId, kind: "full" });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after rebuild.", 500);
+      throw new AppError("Book analysis not found after rebuild.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterRebuild" } });
     }
     return detail;
   }
@@ -398,10 +416,10 @@ export class BookAnalysisCommandService {
       select: { status: true },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status === "archived") {
-      throw new AppError("Archived book analysis budget cannot be updated.", 400);
+      throw new AppError("Archived book analysis budget cannot be updated.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisBudgetCannotBeUpdated" } });
     }
 
     await prisma.bookAnalysis.update({
@@ -412,7 +430,7 @@ export class BookAnalysisCommandService {
     });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after budget update.", 500);
+      throw new AppError("Book analysis not found after budget update.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterBudgetUpdate" } });
     }
     return detail;
   }
@@ -426,17 +444,17 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status !== "failed" && analysis.status !== "cancelled") {
-      throw new AppError("Only failed or cancelled analyses can be resumed with budget.", 400);
+      throw new AppError("Only failed or cancelled analyses can be resumed with budget.", 400, { uiMessage: { key: "serviceErrors:onlyFailedOrCancelledAnalysesCanBeResumedWithBudget" } });
     }
     if (!analysis.lastError?.includes(BOOK_ANALYSIS_BUDGET_EXCEEDED_CODE)) {
-      throw new AppError("Only budget exceeded analyses can use budget resume.", 400);
+      throw new AppError("Only budget exceeded analyses can use budget resume.", 400, { uiMessage: { key: "serviceErrors:onlyBudgetExceededAnalysesCanUseBudgetResume" } });
     }
     const normalizedBudget = normalizeBudgetInput(budgetTokens);
     if (normalizedBudget === null) {
-      throw new AppError("Budget tokens must be a positive number.", 400);
+      throw new AppError("Budget tokens must be a positive number.", 400, { uiMessage: { key: "serviceErrors:budgetTokensMustBeAPositiveNumber" } });
     }
     return this.queueRebuildAnalysis(analysisId, {
       budgetTokens: normalizedBudget,
@@ -460,11 +478,11 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     const effectiveStatus = reconcileBookAnalysisResultStatus(analysis.status, analysis.sections);
     if (effectiveStatus !== "failed" && effectiveStatus !== "cancelled") {
-      throw new AppError("Only failed or cancelled analyses can be retried.", 400);
+      throw new AppError("Only failed or cancelled analyses can be retried.", 400, { uiMessage: { key: "serviceErrors:onlyFailedOrCancelledAnalysesCanBeRetried" } });
     }
     return this.queueRebuildAnalysis(analysisId, {});
   }
@@ -478,13 +496,13 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status === "archived") {
-      throw new AppError("Archived book analysis cannot be cancelled.", 400);
+      throw new AppError("Archived book analysis cannot be cancelled.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisCannotBeCancelled" } });
     }
     if (analysis.status === "succeeded" || analysis.status === "failed" || analysis.status === "cancelled") {
-      throw new AppError("Only queued or running analyses can be cancelled.", 400);
+      throw new AppError("Only queued or running analyses can be cancelled.", 400, { uiMessage: { key: "serviceErrors:onlyQueuedOrRunningAnalysesCanBeCancelled" } });
     }
 
     if (analysis.status === "queued") {
@@ -515,7 +533,7 @@ export class BookAnalysisCommandService {
 
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after cancel.", 500);
+      throw new AppError("Book analysis not found after cancel.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterCancel" } });
     }
     return detail;
   }
@@ -526,7 +544,7 @@ export class BookAnalysisCommandService {
   ): Promise<BookAnalysisDetail> {
     const requestedKeys = Array.from(new Set(sectionKeys));
     if (requestedKeys.length === 0) {
-      throw new AppError("请选择至少一个需要补拆的小节。", 400);
+      throw new AppError("请选择至少一个需要补拆的小节。", 400, { uiMessage: { key: "serviceErrors:selectAtLeastOneSectionToAnalyzeAgain" } });
     }
     await this.queryService.ensureAnalysisSections(analysisId);
     const analysis = await prisma.bookAnalysis.findUnique({
@@ -536,13 +554,13 @@ export class BookAnalysisCommandService {
       },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     if (analysis.status === "archived") {
-      throw new AppError("Archived book analysis cannot be supplemented.", 400);
+      throw new AppError("Archived book analysis cannot be supplemented.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisCannotBeSupplemented" } });
     }
     if (analysis.status === "queued" || analysis.status === "running") {
-      throw new AppError("分析正在运行，请等待当前任务完成后再补拆小节。", 409);
+      throw new AppError("分析正在运行，请等待当前任务完成后再补拆小节。", 409, { uiMessage: { key: "serviceErrors:waitForTheCurrentAnalysisToFinishBeforeFillingIn" } });
     }
 
     const keysToRun = requestedKeys.filter((key) => {
@@ -560,7 +578,7 @@ export class BookAnalysisCommandService {
     if (keysToRun.length === 0) {
       const detail = await this.queryService.getAnalysisById(analysisId);
       if (!detail) {
-        throw new AppError("Book analysis not found.", 404);
+        throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
       }
       return detail;
     }
@@ -582,7 +600,7 @@ export class BookAnalysisCommandService {
         },
       });
       if (queued.count !== 1) {
-        throw new AppError("分析状态已变化，请刷新后重试。", 409);
+        throw new AppError("分析状态已变化，请刷新后重试。", 409, { uiMessage: { key: "serviceErrors:analysisStatusChangedRefreshAndTryAgain" } });
       }
       await tx.bookAnalysisSection.updateMany({
         where: {
@@ -609,7 +627,7 @@ export class BookAnalysisCommandService {
     this.enqueueTask({ analysisId, kind: "full" });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after supplement.", 500);
+      throw new AppError("Book analysis not found after supplement.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterSupplement" } });
     }
     return detail;
   }
@@ -629,13 +647,13 @@ export class BookAnalysisCommandService {
       },
     });
     if (!section) {
-      throw new AppError("Book analysis section not found.", 404);
+      throw new AppError("Book analysis section not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisSectionNotFound" } });
     }
     if (section.analysis.status === "archived") {
-      throw new AppError("Archived book analysis cannot be regenerated.", 400);
+      throw new AppError("Archived book analysis cannot be regenerated.", 400, { uiMessage: { key: "serviceErrors:archivedBookAnalysisCannotBeRegenerated" } });
     }
     if (section.frozen) {
-      throw new AppError("Frozen sections cannot be regenerated until unfrozen.", 400);
+      throw new AppError("Frozen sections cannot be regenerated until unfrozen.", 400, { uiMessage: { key: "serviceErrors:frozenSectionsCannotBeRegeneratedUntilUnfrozen" } });
     }
     await prisma.$transaction(async (tx) => {
       await tx.bookAnalysis.update({
@@ -669,7 +687,7 @@ export class BookAnalysisCommandService {
     this.enqueueTask({ analysisId, kind: "section", sectionKey });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after section regeneration.", 500);
+      throw new AppError("Book analysis not found after section regeneration.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterSectionRegeneration" } });
     }
     return detail;
   }
@@ -702,7 +720,7 @@ export class BookAnalysisCommandService {
       const where = { analysisId_sectionKey: { analysisId, sectionKey } };
       const section = await tx.bookAnalysisSection.findUnique({ where, select: { aiContent: true } });
       if (!section) {
-        throw new AppError("Book analysis section not found.", 404);
+        throw new AppError("Book analysis section not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisSectionNotFound" } });
       }
       const editedContent = getManualBookAnalysisContent({
         editedContent: input.editedContent,
@@ -728,7 +746,7 @@ export class BookAnalysisCommandService {
     }), { label: "book-analysis-section-update" });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after section update.", 500);
+      throw new AppError("Book analysis not found after section update.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterSectionUpdate" } });
     }
     return detail;
   }
@@ -741,7 +759,7 @@ export class BookAnalysisCommandService {
       where: { id: analysisId },
     });
     if (!analysis) {
-      throw new AppError("Book analysis not found.", 404);
+      throw new AppError("Book analysis not found.", 404, { uiMessage: { key: "serviceErrors:bookAnalysisNotFound2" } });
     }
     await prisma.bookAnalysis.update({
       where: { id: analysisId },
@@ -749,7 +767,7 @@ export class BookAnalysisCommandService {
     });
     const detail = await this.queryService.getAnalysisById(analysisId);
     if (!detail) {
-      throw new AppError("Book analysis not found after status update.", 500);
+      throw new AppError("Book analysis not found after status update.", 500, { uiMessage: { key: "serviceErrors:bookAnalysisNotFoundAfterStatusUpdate" } });
     }
     return detail;
   }
@@ -766,7 +784,7 @@ export class BookAnalysisCommandService {
     const startChapter = result.chapters.find((chapter) => chapter.chapterIndex === input.range?.startChapterIndex);
     const endChapter = result.chapters.find((chapter) => chapter.chapterIndex === input.range?.endChapterIndex);
     if (!startChapter || !endChapter || endChapter.endOffset <= startChapter.startOffset) {
-      throw new AppError("Selected chapter range is not available for this document version.", 400);
+      throw new AppError("Selected chapter range is not available for this document version.", 400, { uiMessage: { key: "serviceErrors:selectedChapterRangeIsNotAvailableForThisDocumentVersion" } });
     }
     return {
       startChapterIndex: startChapter.chapterIndex,

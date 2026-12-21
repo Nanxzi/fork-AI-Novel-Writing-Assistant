@@ -1,12 +1,19 @@
 "use strict";
 
 const { randomUUID } = require("node:crypto");
+const { StringDecoder } = require("node:string_decoder");
 const { ModelLedger } = require("./ledger.cjs");
 const { textRequest } = require("./contract.cjs");
 const { ModelAdmission } = require("./admission.cjs");
 const { BrowserBroker, keyRequired } = require("./browserBroker.cjs");
 const { resolveEndpoint, sendPinned } = require("./endpoint.cjs");
 const { responseGuard } = require("./responseGuard.cjs");
+const {
+  createContentFilter,
+  assertRequestCompliant,
+  createSseOutputFilter,
+  assertJsonResponseCompliant,
+} = require("./contentFilter.cjs");
 const { HostedModelPool } = require("./hostedPool.cjs");
 const { TurnstileVerifier } = require("./turnstile.cjs");
 
@@ -36,8 +43,52 @@ function upstreamError(status, hosted = false) {
 
 function usageTokens(value) {
   const usage = value?.usage;
-  const count = usage?.total_tokens ?? (Number.isFinite(usage?.input_tokens) && Number.isFinite(usage?.output_tokens) ? usage.input_tokens + usage.output_tokens : undefined);
+  if (!usage || typeof usage !== "object") return undefined;
+  const count = usage.total_tokens
+    ?? (Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens)
+      ? usage.input_tokens + usage.output_tokens
+      : undefined)
+    ?? (Number.isFinite(usage.prompt_tokens) && Number.isFinite(usage.completion_tokens)
+      ? usage.prompt_tokens + usage.completion_tokens
+      : undefined);
   return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
+
+function parseSseDataPayload(line) {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith("data:")) return null;
+  const payload = trimmed.slice(5).trim();
+  if (!payload || payload === "[DONE]") return null;
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return null;
+  }
+}
+
+function extractSseOutputChars(value) {
+  if (!value || typeof value !== "object") return 0;
+  let chars = 0;
+  if (Array.isArray(value.choices)) {
+    for (const choice of value.choices) {
+      if (typeof choice?.delta?.content === "string") chars += choice.delta.content.length;
+      if (typeof choice?.delta?.reasoning_content === "string") chars += choice.delta.reasoning_content.length;
+      if (typeof choice?.message?.content === "string") chars += choice.message.content.length;
+      if (typeof choice?.text === "string") chars += choice.text.length;
+      if (Array.isArray(choice?.delta?.tool_calls)) {
+        for (const call of choice.delta.tool_calls) {
+          if (typeof call?.function?.arguments === "string") chars += call.function.arguments.length;
+        }
+      }
+    }
+  }
+  if (typeof value.delta === "string") chars += value.delta.length;
+  if (typeof value.output_text === "string") chars += value.output_text.length;
+  return chars;
+}
+
+function estimateCompletedHostedTokens(inputChars, outputChars) {
+  return Math.max(1, Math.ceil(Math.max(0, inputChars) * 0.7) + Math.ceil(Math.max(0, outputChars) * 0.85));
 }
 
 function createModelGateway(config, registry, { transport = sendPinned, resolveHost, turnstileFetch } = {}) {
@@ -45,6 +96,11 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
   const admission = new ModelAdmission(config);
   const hostedPool = new HostedModelPool(config);
   const turnstile = new TurnstileVerifier(config, { fetchImpl: turnstileFetch });
+  const contentFilter = createContentFilter({
+    enabled: config.contentFilterEnabled,
+    extraWords: config.sensitiveWords,
+    wordsFile: config.sensitiveWordsFile,
+  });
 
   async function testConnection(_visitor, profile, apiKey) {
     const startedAt = Date.now();
@@ -102,54 +158,160 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
     return broker.modelAccess(visitor, baseURL);
   }
 
-  async function pipeUpstream({ upstream, res, guard, controller, record, feedback, isHosted, providerId }) {
+  async function writeChunk(res, chunk, controller) {
+    if (!chunk.length) return;
+    if (!res.write(chunk)) await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        res.off("drain", drain);
+        res.off("close", closed);
+        controller.signal.removeEventListener("abort", closed);
+      };
+      const drain = () => { cleanup(); resolve(); };
+      const closed = () => { cleanup(); reject(new Error("Client closed.")); };
+      res.once("drain", drain);
+      res.once("close", closed);
+      controller.signal.addEventListener("abort", closed, { once: true });
+      if (controller.signal.aborted || res.destroyed) closed();
+    });
+  }
+
+  async function pipeUpstream({ upstream, res, guard, controller, record, feedback, isHosted, providerId, inputChars = 0 }) {
     let observed;
     let received = 0;
+    let outputChars = 0;
     let pending = "";
     const isStream = (upstream.headers.get("content-type") || "").includes("text/event-stream");
-    res.writeHead(upstream.status, {
-      "content-type": isStream ? "text/event-stream" : "application/json; charset=utf-8",
-      "cache-control": "no-store",
-      "x-accel-buffering": "no",
-    });
+
+    const consumeSseLine = (line) => {
+      const value = parseSseDataPayload(line);
+      if (!value) return;
+      outputChars += extractSseOutputChars(value);
+      observed = usageTokens(value) ?? usageTokens(value.response) ?? observed;
+    };
+
+    const guardPush = (raw) => {
+      try {
+        return guard.push(raw);
+      } catch (error) {
+        error.code = "DEMO_SECRET_LEAK";
+        res.destroy();
+        throw error;
+      }
+    };
+    const guardTail = () => {
+      try {
+        return guard.tail();
+      } catch (error) {
+        error.code = "DEMO_SECRET_LEAK";
+        res.destroy();
+        throw error;
+      }
+    };
+
+    if (!isStream) {
+      const safeChunks = [];
+      for await (const raw of upstream.body || []) {
+        received += raw.length;
+        if (received > config.maxResponseBytes) throw new Error("Model response limit exceeded.");
+        const chunk = guardPush(raw);
+        if (chunk.length) safeChunks.push(Buffer.from(chunk));
+      }
+      const tail = guardTail();
+      if (tail.length) safeChunks.push(Buffer.from(tail));
+      const fullBuffer = Buffer.concat(safeChunks);
+      const fullText = fullBuffer.toString("utf8");
+      try {
+        assertJsonResponseCompliant(fullText, contentFilter);
+      } catch (error) {
+        broker.recordOutcome(record, feedback, { status: 422, code: "DEMO_CONTENT_BLOCKED", message: error.message });
+        throw error;
+      }
+      try {
+        const parsed = JSON.parse(fullText);
+        observed = usageTokens(parsed) ?? usageTokens(parsed?.response);
+        outputChars = extractSseOutputChars(parsed) || fullText.length;
+      } catch {
+        outputChars = fullText.length;
+      }
+      if (observed === undefined && isHosted) {
+        observed = estimateCompletedHostedTokens(inputChars, outputChars);
+      }
+      if (isHosted && providerId) hostedPool.markSuccess(providerId);
+      broker.recordOutcome(record, feedback, null);
+      res.writeHead(upstream.status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-accel-buffering": "no",
+      });
+      res.end(fullBuffer);
+      return observed;
+    }
+
+    const sseFilter = createSseOutputFilter(contentFilter);
+    const sseDecoder = new StringDecoder("utf8");
+    let headersWritten = false;
+    const ensureStreamHeaders = () => {
+      if (headersWritten) return;
+      headersWritten = true;
+      res.writeHead(upstream.status, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        "x-accel-buffering": "no",
+      });
+    };
+
     for await (const raw of upstream.body || []) {
       received += raw.length;
       if (received > config.maxResponseBytes) throw new Error("Model response limit exceeded.");
-      const chunk = guard.push(raw);
+      const chunk = guardPush(raw);
       if (!chunk.length) continue;
-      if (!res.write(chunk)) await new Promise((resolve, reject) => {
-        const cleanup = () => {
-          res.off("drain", drain);
-          res.off("close", closed);
-          controller.signal.removeEventListener("abort", closed);
-        };
-        const drain = () => { cleanup(); resolve(); };
-        const closed = () => { cleanup(); reject(new Error("Client closed.")); };
-        res.once("drain", drain);
-        res.once("close", closed);
-        controller.signal.addEventListener("abort", closed, { once: true });
-        if (controller.signal.aborted || res.destroyed) closed();
-      });
-      pending += Buffer.from(chunk).toString("utf8");
-      if (isStream) {
+      let readyChunks;
+      try {
+        readyChunks = sseFilter.push(chunk);
+      } catch (error) {
+        await upstream.body?.cancel().catch(() => {});
+        broker.recordOutcome(record, feedback, { status: 422, code: "DEMO_CONTENT_BLOCKED", message: error.message });
+        throw error;
+      }
+      for (const out of readyChunks) {
+        ensureStreamHeaders();
+        await writeChunk(res, out, controller);
+        pending += sseDecoder.write(Buffer.from(out));
         const lines = pending.split("\n");
         pending = lines.pop() || "";
-        for (const line of lines) if (line.startsWith("data: ")) {
-          try {
-            const value = JSON.parse(line.slice(6));
-            observed = usageTokens(value) ?? usageTokens(value.response) ?? observed;
-          } catch {}
-        }
+        for (const line of lines) consumeSseLine(line);
         if (pending.length > 262144) pending = "";
-      } else if (pending.length > config.maxResponseBytes) throw new Error("Model response limit exceeded.");
+      }
     }
-    const tail = guard.tail();
-    if (!isStream) {
-      try { observed = usageTokens(JSON.parse(pending + tail.toString("utf8"))); } catch {}
+    const tail = guardTail();
+    let finalChunks = [];
+    try {
+      if (tail.length) finalChunks.push(...sseFilter.push(tail));
+      finalChunks.push(...sseFilter.flush());
+    } catch (error) {
+      broker.recordOutcome(record, feedback, { status: 422, code: "DEMO_CONTENT_BLOCKED", message: error.message });
+      throw error;
+    }
+    ensureStreamHeaders();
+    for (const out of finalChunks) {
+      await writeChunk(res, out, controller);
+      pending += sseDecoder.write(Buffer.from(out));
+      const lines = pending.split("\n");
+      pending = lines.pop() || "";
+      for (const line of lines) consumeSseLine(line);
+    }
+    const decodedTail = sseDecoder.end();
+    if (decodedTail) pending += decodedTail;
+    if (pending.trim()) {
+      for (const line of pending.split("\n")) consumeSseLine(line);
+      pending = "";
+    }
+    if (observed === undefined && isHosted) {
+      observed = estimateCompletedHostedTokens(inputChars, outputChars);
     }
     if (isHosted && providerId) hostedPool.markSuccess(providerId);
     broker.recordOutcome(record, feedback, null);
-    res.end(Buffer.from(tail));
+    res.end();
     return observed;
   }
 
@@ -164,11 +326,11 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
     const poolTotals = hostedPool.totals();
     const feedback = record.feedback;
 
-    // Pre-flight admission reserves input bytes plus a 4096-token output floor so high
-    // requested max_tokens do not prematurely block remaining daily quota. Post-call
-    // settlement reconciles to actual upstream total_tokens (or keeps this floor if usage is omitted).
+    // Pre-flight admission reserves an approximate input token count plus a 2048-token output floor
+    // so long Chinese/JSON prompts are not blocked prematurely. Post-call settlement reconciles to
+    // actual upstream total_tokens (or falls back to actual input + output text length on 200 OK).
     const estimateHostedTokens = (encodedJson, outputTokens) =>
-      Math.max(1, Math.ceil(encodedJson.length * 0.9)) + Math.min(outputTokens ?? 4096, 4096);
+      Math.max(1, Math.ceil(encodedJson.length * 0.65)) + Math.min(outputTokens ?? 2048, 2048);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const probe = textRequest(input, responses, record.profile.model, null);
@@ -275,10 +437,21 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
           json(res, failure.status, failure.message, failure.code);
           return;
         }
-        observed = await pipeUpstream({ upstream, res, guard, controller, record, feedback, isHosted: true, providerId: provider.id });
+        observed = await pipeUpstream({
+          upstream,
+          res,
+          guard,
+          controller,
+          record,
+          feedback,
+          isHosted: true,
+          providerId: provider.id,
+          inputChars: encoded.length,
+        });
         return;
       } catch (error) {
         if (chargedId) { ledger.settleHosted(chargedId, undefined); chargedId = undefined; }
+        if (error?.code === "DEMO_CONTENT_BLOCKED" || error?.code === "DEMO_SECRET_LEAK") throw error;
         const canFailover = attempt === 0 && !res.headersSent && !controller.signal.aborted
           && hostedPool.selectProvider(ledger, estimatedTokens, tried);
         if (canFailover) {
@@ -333,6 +506,13 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
       const responses = req.url.endsWith("/responses");
       const visitor = broker.current(visitorId);
       await config.assertModelStorage?.(visitor);
+      try {
+        assertRequestCompliant(input, contentFilter);
+      } catch (error) {
+        broker.recordOutcome(record, record.feedback, { status: 422, code: "DEMO_CONTENT_BLOCKED", message: error.message });
+        json(res, 422, error.message, "DEMO_CONTENT_BLOCKED");
+        return;
+      }
 
       if (record.mode === "hosted") {
         await handleHostedCall({ req, res, record, visitor, input, responses, controller, abort });
@@ -410,6 +590,8 @@ function createModelGateway(config, registry, { transport = sendPinned, resolveH
     isBusy: (id) => admission.busy(id),
     hostedAdminSummary: () => hostedPool.adminSummary(ledger),
     resetHostedCooldown: (providerId) => hostedPool.resetCooldown(providerId),
+    clearVisitor: (id) => broker.clearVisitor(id),
+    clearAllVisitors: () => broker.clearAllVisitors(),
     setAddress: (origin) => { baseURL = origin + "/internal/model/v1"; },
     close,
   };

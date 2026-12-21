@@ -1,4 +1,8 @@
 import {characterAliases} from "@ai-novel/shared/characters";
+import {
+  extractRedLineTexts,
+  parseScopedRedLines,
+} from "@ai-novel/shared/types/bookContractRedLines";
 import type { Prisma } from "@prisma/client";
 import type {
   CanonicalStateSnapshot,
@@ -8,6 +12,7 @@ import type { GenerationContextPackage } from "@ai-novel/shared/types/chapterRun
 import { prisma } from "../../../db/prisma";
 import { characterResourceLedgerService } from "../characterResource/CharacterResourceLedgerService";
 import { readChapterCharacterAdjustments } from "../characters/forwardAdjustments/chapterFields";
+import { chapterRedLineTexts } from "./chapterRedLines";
 
 function compactText(value: string | null | undefined, fallback = ""): string {
   return String(value ?? "").replace(/\s+/g, " ").trim() || fallback;
@@ -113,6 +118,9 @@ export class CanonicalStateService {
           genre: { select: { name: true } },
           world: true,
           bookContract: true,
+          storyMacroPlan: {
+            select: { constraintEngineJson: true },
+          },
           characters: {
             orderBy: { createdAt: "asc" },
             select: {
@@ -346,6 +354,14 @@ export class CanonicalStateService {
       }));
 
     const chapterGoal = compactText(currentChapter?.expectation) || compactText(latestSnapshot?.summary);
+    const hardConstraintTexts = typeof chapterOrder === "number"
+      ? chapterRedLineTexts(
+          parseScopedRedLines(novel.bookContract?.absoluteRedLinesJson, 20),
+          novel.storyMacroPlan?.constraintEngineJson,
+          chapterOrder,
+          novel.estimatedChapterCount,
+        )
+      : extractRedLineTexts(novel.bookContract?.absoluteRedLinesJson, 20);
 
     return {
       novelId,
@@ -366,7 +382,7 @@ export class CanonicalStateService {
         escalationLadder: novel.bookContract?.escalationLadder ?? null,
         relationshipMainline: novel.bookContract?.relationshipMainline ?? null,
         toneGuardrails: takeUnique([novel.styleTone], 1),
-        hardConstraints: takeUnique(parseStringArray(novel.bookContract?.absoluteRedLinesJson), 8),
+        hardConstraints: takeUnique(hardConstraintTexts, 8),
       },
       worldState: novel.world ? {
         worldId: novel.world.id,

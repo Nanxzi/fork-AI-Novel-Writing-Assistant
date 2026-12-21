@@ -1,4 +1,26 @@
 import { z } from "zod";
+import { BOOK_GOAL_ITEM_KEYS, BOOK_GOAL_SOURCES } from "./bookGoal.js";
+import type { WriteGuardSummary } from "../writeGuard.js";
+
+export const BOOK_EDIT_GOAL_FIELDS = [
+  "authorStatement",
+  "scaleLabel",
+  ...BOOK_GOAL_ITEM_KEYS,
+] as const;
+
+export type BookEditGoalField = (typeof BOOK_EDIT_GOAL_FIELDS)[number];
+
+export const bookEditRoadmapStageDraftSchema = z.object({
+  stageId: z.string().trim().min(1).max(40).optional(),
+  name: z.string().trim().min(1).max(100),
+  stageScope: z.string().trim().min(1).max(200),
+  changeFocus: z.string().trim().min(1).max(220),
+  triggerAndDecision: z.string().trim().min(1).max(240),
+  costAndConsequence: z.string().trim().min(1).max(240),
+  exitEvidence: z.string().trim().min(1).max(220),
+});
+
+export type BookEditRoadmapStageDraft = z.infer<typeof bookEditRoadmapStageDraftSchema>;
 
 export const BOOK_EDIT_CONTRACT_FIELDS = [
   "readingPromise",
@@ -14,8 +36,28 @@ export const BOOK_EDIT_CONTRACT_FIELDS = [
 
 export type BookEditContractField = (typeof BOOK_EDIT_CONTRACT_FIELDS)[number];
 
+export const BOOK_EDIT_CHARACTER_CAST_ROLES = [
+  "protagonist",
+  "antagonist",
+  "ally",
+  "foil",
+  "mentor",
+  "love_interest",
+  "pressure_source",
+  "catalyst",
+] as const;
+
+export type BookEditCharacterCastRole = (typeof BOOK_EDIT_CHARACTER_CAST_ROLES)[number];
+
+export const BOOK_EDIT_CHARACTER_GENDERS = ["male", "female", "other", "unknown"] as const;
+
+export type BookEditCharacterGender = (typeof BOOK_EDIT_CHARACTER_GENDERS)[number];
+
 export const BOOK_EDIT_CHARACTER_FIELDS = [
   "role",
+  "castRole",
+  "gender",
+  "relationToProtagonist",
   "storyFunction",
   "personality",
   "background",
@@ -151,12 +193,71 @@ export const bookSteeringDirectiveSchema = z.object({
 
 export type BookSteeringDirective = z.infer<typeof bookSteeringDirectiveSchema>;
 
+export const BOOK_EDIT_SCOPE_CLASSES = [
+  "author_explicit",
+  "ai_provisional",
+  "opening_local",
+  "book_boundary",
+] as const;
+
+export type BookEditScopeClass = (typeof BOOK_EDIT_SCOPE_CLASSES)[number];
+
+export const BOOK_EDIT_RECOMMENDED_ACTIONS = [
+  "apply",
+  "optional",
+  "preserve",
+  "review_prose",
+] as const;
+
+export type BookEditRecommendedAction = (typeof BOOK_EDIT_RECOMMENDED_ACTIONS)[number];
+
+export const BOOK_EDIT_STAGE_SCOPE_MODES = [
+  "expanding",
+  "fixed_stage",
+  "episodic",
+  "flexible",
+] as const;
+
+export type BookEditStageScopeMode = (typeof BOOK_EDIT_STAGE_SCOPE_MODES)[number];
+
 const opId = z.string().trim().min(1).max(120);
 const shortText = z.string().trim().min(1).max(240);
 const reasonText = z.string().trim().min(1).max(600);
 const fieldValue = z.string().max(12000);
 
+const bookEditOperationImpactMetaFields = {
+  scopeClass: z.enum(BOOK_EDIT_SCOPE_CLASSES).optional(),
+  impactBasis: z.string().trim().min(1).max(400).optional(),
+  dependsOn: z.array(opId).max(10).optional(),
+  recommendedAction: z.enum(BOOK_EDIT_RECOMMENDED_ACTIONS).optional(),
+  preservedItems: z.array(z.string().trim().min(1).max(200)).max(6).optional(),
+  stageRefs: z.array(z.string().trim().min(1).max(120)).max(6).optional(),
+};
+
 export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
+  z.object({
+    id: opId,
+    targetType: z.literal("book_goal"),
+    beforeSource: z.enum(BOOK_GOAL_SOURCES).optional(),
+    field: z.enum(BOOK_EDIT_GOAL_FIELDS),
+    label: shortText,
+    before: fieldValue,
+    after: fieldValue,
+    source: z.enum(BOOK_GOAL_SOURCES).optional(),
+    reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
+  }),
+  z.object({
+    id: opId,
+    targetType: z.literal("book_roadmap"),
+    stageScopeMode: z.enum(BOOK_EDIT_STAGE_SCOPE_MODES).optional(),
+    bookBounds: z.string().trim().max(320).optional(),
+    stages: z.array(bookEditRoadmapStageDraftSchema).min(1).max(6).optional(),
+    before: fieldValue,
+    beforeFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
+  }),
   z.object({
     id: opId,
     targetType: z.literal("book_contract"),
@@ -165,6 +266,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     after: fieldValue,
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -176,6 +278,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     after: fieldValue,
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -188,6 +291,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     after: fieldValue,
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -201,6 +305,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     after: fieldValue,
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -212,6 +317,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     after: fieldValue,
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -230,12 +336,16 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     narrativeRole: z.string().trim().max(1000).default(""),
     before: fieldValue.optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
     targetType: z.literal("character_create"),
     name: z.string().trim().min(1).max(80),
     role: z.string().trim().min(1).max(80),
+    castRole: z.enum(BOOK_EDIT_CHARACTER_CAST_ROLES).optional(),
+    gender: z.enum(BOOK_EDIT_CHARACTER_GENDERS).optional(),
+    relationToProtagonist: z.string().trim().max(400).default(""),
     storyFunction: z.string().trim().max(400).default(""),
     personality: z.string().trim().max(1000).default(""),
     background: z.string().trim().max(2000).default(""),
@@ -244,6 +354,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     secret: z.string().trim().max(600).default(""),
     voiceTexture: z.string().trim().max(400).default(""),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -262,6 +373,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     nextTurnPoint: z.string().trim().max(600).default(""),
     before: fieldValue.optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -277,6 +389,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     statusReason: z.string().trim().max(600).optional(),
     before: fieldValue.optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -294,6 +407,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     holderKnows: z.boolean().optional(),
     before: fieldValue.optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -310,6 +424,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     mustAvoid: z.string().trim().max(1000).default(""),
     before: fieldValue.optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -322,6 +437,7 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     before: fieldValue,
     beforeFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
   z.object({
     id: opId,
@@ -330,8 +446,9 @@ export const bookEditOperationSchema = z.discriminatedUnion("targetType", [
     directiveId: opId.optional(),
     scope: z.enum(BOOK_STEERING_SCOPES),
     title: z.string().trim().min(1).max(120),
-    content: z.string().trim().min(1).max(1200),
+    content: z.string().trim().max(1200),
     reason: reasonText,
+    ...bookEditOperationImpactMetaFields,
   }),
 ]);
 
@@ -390,6 +507,24 @@ export const bookEditSuggestedActionSchema = z.discriminatedUnion("kind", [
 
 export type BookEditSuggestedAction = z.infer<typeof bookEditSuggestedActionSchema>;
 
+export const bookEditPreservedSummaryItemSchema = z.object({
+  scope: z.string().trim().min(1).max(120),
+  items: z.array(z.string().trim().min(1).max(360)).min(1).max(8),
+  basis: z.string().trim().min(1).max(300).optional(),
+});
+
+export type BookEditPreservedSummaryItem = z.infer<typeof bookEditPreservedSummaryItemSchema>;
+
+export const bookEditDependencyWarningSchema = z.object({
+  operationId: opId,
+  missingDependencyIds: z.array(opId).max(10),
+  status: z.enum(["missing_upstream", "upstream_not_recommended", "ready_after_partial_apply"]),
+  message: z.string().trim().min(1).max(400),
+  suggestedFix: z.string().trim().min(1).max(240).optional(),
+});
+
+export type BookEditDependencyWarning = z.infer<typeof bookEditDependencyWarningSchema>;
+
 export const bookEditPlanSchema = z.object({
   planId: opId,
   summary: z.string().trim().min(1).max(600),
@@ -399,6 +534,10 @@ export const bookEditPlanSchema = z.object({
   status: z.enum(["proposed", "partially_applied", "applied"]),
   inspectedSources: z.array(bookEditInspectedSourceSchema).optional(),
   suggestedActions: z.array(bookEditSuggestedActionSchema).optional(),
+  stageScopeMode: z.enum(BOOK_EDIT_STAGE_SCOPE_MODES).optional(),
+  preservedSummary: z.array(bookEditPreservedSummaryItemSchema).optional(),
+  dependencyWarnings: z.array(bookEditDependencyWarningSchema).optional(),
+  sourceVolumeVersionId: opId.nullable().optional(),
 });
 
 export type BookEditPlan = z.infer<typeof bookEditPlanSchema>;
@@ -420,6 +559,8 @@ export const queuedBookEditBatchSchema = z.object({
   summary: z.string().trim().min(1).max(600),
   operations: z.array(bookEditOperationSchema).min(1),
   status: z.enum(["queued", "applied", "failed", "cancelled"]),
+  allowMissingDependencies: z.boolean().optional(),
+  acknowledgedMissingDependencies: z.record(opId, z.array(opId).max(10)).optional(),
   createdAt: z.string().trim().min(1),
   appliedAt: z.string().trim().min(1).nullable().optional(),
   error: z.string().trim().max(600).nullable().optional(),
@@ -451,6 +592,7 @@ export const applyBookEditPlanSchema = z.object({
   turnId: z.string().trim().min(1).max(160),
   operationIds: z.array(opId).min(1).max(40),
   mode: z.enum(["immediate", "queue_if_busy"]).optional(),
+  allowMissingDependencies: z.boolean().optional(),
 });
 
 export type ApplyBookEditPlanInput = z.infer<typeof applyBookEditPlanSchema>;
@@ -464,6 +606,7 @@ export interface ApplyBookEditPlanResult {
   directives: BookSteeringDirective[];
   queuedBatches: QueuedBookEditBatch[];
   plan: BookEditPlan;
+  writeGuardSummary?: WriteGuardSummary;
 }
 
 export const prepareBookEditProseReviewSchema = z.object({

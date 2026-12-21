@@ -4,6 +4,10 @@ import type {VolumeChapterListProgress} from "@ai-novel/shared/types/volumePlann
 import type {DirectorChapterBudgetView} from "@ai-novel/shared/types/director/chapterBudget";
 import type {DirectorUnknownClaimsView} from "@ai-novel/shared/types/director/unknownClaims";
 import type {DirectorWorkerStatus} from "@ai-novel/shared/types/director/worker";
+import {
+  DIRECTOR_EXECUTION_WINDOW_DUPLICATE_ROUTE,
+  DIRECTOR_EXECUTION_WINDOW_MISSING_ROUTE,
+} from "./types";
 import type {
   ArtifactType,
   ActionRejection,
@@ -113,6 +117,7 @@ export interface ProjectionInput {
   formatError?: (error: unknown) => string | null;
   chapterListProgress?: VolumeChapterListProgress;
   executionFailure?: string;
+  executionFailureCode?: string;
   actionRejection?: ActionRejection;
   contract: RunContract;
   control: RunControl;
@@ -175,7 +180,7 @@ export function project(input: ProjectionInput): DashboardView {
       const types = control.gate?.artifactTypes ?? [];
       headline = `请确认「${types.map((type) => infoOf(type).label).join("、")}」后继续`;
       nextActionGuidance = types.includes("chapter_batch_closed")
-        ? "打开本批正文，选一章阅读或与 AI 讨论，核对采纳的段落后确认本批。"
+        ? "核对本批次正文；如需微调，可直接编辑对应章节或使用 AI 改书助手，确认无误后放行。"
         : "打开本阶段结果，核对后点击“确认结果并继续”。AI 会继续推进本次授权范围。";
       if (types.some(type => {
         const artifact = latestArtifact(facts, type, contract.scope);
@@ -241,6 +246,33 @@ export function project(input: ProjectionInput): DashboardView {
         },
         CANCEL_ACTION,
       ];
+      const isDuplicateRouteFailure = input.executionFailureCode === DIRECTOR_EXECUTION_WINDOW_DUPLICATE_ROUTE;
+      const isMissingRouteFailure = input.executionFailureCode === DIRECTOR_EXECUTION_WINDOW_MISSING_ROUTE;
+      if ((isDuplicateRouteFailure || isMissingRouteFailure) && control.pause?.reason === "execution_retry_budget_exhausted") {
+        headline = isDuplicateRouteFailure
+          ? "章节路线存在重复章序，需要清理后继续"
+          : "授权范围缺少章节路线，需要补齐后继续";
+        nextActionGuidance = isDuplicateRouteFailure
+          ? "请先打开本书「节奏 / 拆章」规划页清理冲突的重复章序并保存，再回来点击“从保存进度继续”。"
+          : "请先打开本书「节奏 / 拆章」规划页补齐缺失的章节路线并保存，再回来点击“从保存进度继续”；也可以取消本次创作后缩小写作范围。";
+        availableActions = [
+          {
+            id: "open_chapter_routes",
+            label: "打开节奏与拆章规划",
+            kind: "navigate",
+            primary: true,
+            target: `/novels/${encodeURIComponent(contract.novelId)}/edit?stage=structured`,
+          },
+          {
+            id: "resume",
+            label: "从保存进度继续",
+            kind: "command",
+            primary: false,
+            command: "resume",
+          },
+          CANCEL_ACTION,
+        ];
+      }
       const replanTarget = pauseKind === "replan" ? input.production?.replanTarget : undefined;
       if (replanTarget) {
         const {chapterId, chapterOrder, routeSaved} = replanTarget;

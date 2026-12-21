@@ -18,11 +18,13 @@ Wiki 不记录单次提交改了什么，也不替代 release notes。它只记�
 - [模块边界与文档治理](./architecture/module-boundaries.md)
 - [服务端轻量契约与执行装配边界](./architecture/server-lightweight-dependency-boundaries.md)
 - [自动导演新内核事实层边界](./architecture/director-next-fact-layer.md)
+- [V2 创作工作台只读聚合、增量刷新与按章正文边界](./architecture/director-workspace-read-boundary.md)
 - [正文生产内核运行进度、提交与恢复](./architecture/production-kernel-persistence.md)
 - [当前模型选择与厂商默认模型边界](./architecture/model-selection.md)
 - [配置项归属与可见性规范](./architecture/configuration-conventions.md)
 - [界面语言与创作内容边界](./architecture/i18n-boundaries.md)
 - [API 访问令牌边界](./architecture/access-token-boundary.md)
+- [桌面端局域网 Web 运行契约](./architecture/desktop-lan-web-runtime.md)
 - [独立大纲工作台边界](./architecture/outline-workbench.md)
 - [Agent 入口归属与收口规则](./architecture/agent-entrypoints-ownership.md)
 
@@ -49,6 +51,7 @@ Wiki 不记录单次提交改了什么，也不替代 release notes。它只记�
 - [图片生成确认与统一运行时](./workflows/image-generation-confirmation-runtime.md)
 - [Creative Hub 边界](./workflows/creative-hub-boundary.md)
 - [V2 导演对话式开书向导](./workflows/director-v2-book-opening-agent.md)
+- [V2 导演台全书规划契约、三层世界边界与统一运行机制](./workflows/director-v2-full-book-planning-contract.md)
 
 ### Prompts
 
@@ -73,6 +76,7 @@ Wiki 不记录单次提交改了什么，也不替代 release notes。它只记�
 ### Product
 
 - [手机快捷终端](./product/mobile-quick-terminal.md)
+- [作者主导的辅助创作](./product/author-led-assisted-writing.md)
 
 - [新手优先与整本小说完成原则](./product/beginner-first-novel-completion.md)
 - [工作台状态表达与下一步合同](./product/workspace-status-expression.md)

@@ -1,3 +1,4 @@
+import { parseScopedRedLines, type ScopedRedLine } from "@ai-novel/shared/types/bookContractRedLines";
 import type { PromptContextBlock } from "../../core/promptTypes";
 
 const CHARACTER_NAMING_GUIDANCE = [
@@ -51,6 +52,44 @@ function stringifyJsonLike(value: string | null | undefined, fallback: string): 
   return toOptionalText(value) ?? fallback;
 }
 
+function formatScopedRedLineEntries(entries: readonly ScopedRedLine[]): string[] {
+  return entries
+    .map((item) => (item.scope === "whole_book" ? item.text : `[stage:${item.scope.stageId}] ${item.text}`))
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
+function parseRedLines(input: {
+  absoluteRedLines?: string[] | null;
+  scopedAbsoluteRedLines?: ScopedRedLine[] | null;
+  absoluteRedLinesJson?: string | null;
+} | null | undefined): string[] {
+  if (!input) {
+    return [];
+  }
+  if (Array.isArray(input.scopedAbsoluteRedLines) && input.scopedAbsoluteRedLines.length > 0) {
+    return formatScopedRedLineEntries(input.scopedAbsoluteRedLines);
+  }
+  if (input.absoluteRedLinesJson?.trim()) {
+    return formatScopedRedLineEntries(parseScopedRedLines(input.absoluteRedLinesJson, 8));
+  }
+  if (Array.isArray(input.absoluteRedLines)) {
+    return input.absoluteRedLines.map((item) => item.trim()).filter(Boolean).slice(0, 8);
+  }
+  return [];
+}
+
+function compactText(value: string | null | undefined, maxChars: number): string | null {
+  const normalized = toOptionalText(value);
+  if (!normalized) {
+    return null;
+  }
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
 export interface CharacterCastContextBlocksInput {
   projectTitle: string;
   estimatedChapterCount?: number | null;
@@ -64,6 +103,7 @@ export interface CharacterCastContextBlocksInput {
   corePromise?: string | null;
   coreSetting?: string | null;
   characterArcs?: string | null;
+  mechanicsDecisionText?: string | null;
   worldRules?: string | null;
   worldStage?: string | null;
   worldFocusHints?: {
@@ -81,6 +121,9 @@ export interface CharacterCastContextBlocksInput {
     chapter30Payoff: string;
     escalationLadder: string;
     relationshipMainline: string;
+    absoluteRedLines?: string[] | null;
+    scopedAbsoluteRedLines?: ScopedRedLine[] | null;
+    absoluteRedLinesJson?: string | null;
   } | null;
   existingCharacterNames?: string[];
 }
@@ -100,6 +143,29 @@ function formatWorldFocusHints(input: {
 }
 
 export function buildCharacterCastContextBlocks(input: CharacterCastContextBlocksInput): PromptContextBlock[] {
+  const redLines = parseRedLines(input.bookContract);
+  const existingNames = (input.existingCharacterNames ?? []).map((name) => name.trim()).filter(Boolean);
+  const essentialConstraintLines = [
+    toOptionalText(input.mechanicsDecisionText)
+      ? `本书统一运行机制与能力边界：${compactText(input.mechanicsDecisionText, 360)}`
+      : null,
+    toOptionalText(input.worldRules)
+      ? `当前生效世界硬规则：${compactText(input.worldRules, 420)}`
+      : null,
+    toOptionalText(input.worldStage)
+      ? `当前世界舞台要点：${compactText(input.worldStage, 420)}`
+      : null,
+    input.bookContract?.coreSellingPoint
+      ? `书级主卖点：${compactText(input.bookContract.coreSellingPoint, 180)}`
+      : null,
+    redLines.length > 0
+      ? `绝对红线（不可违背）：${redLines.map((line) => compactText(line, 90)).filter(Boolean).join("；")}`
+      : null,
+    existingNames.length > 0
+      ? `禁止复用现有角色名：${existingNames.slice(0, 30).join("、")}`
+      : null,
+  ].filter((line): line is string => Boolean(line));
+
   const blocks = [
     createBlock({
       id: "character_cast_story_input",
@@ -111,6 +177,15 @@ export function buildCharacterCastContextBlocks(input: CharacterCastContextBlock
         input.storyInput,
         input.estimatedChapterCount ? `预计篇幅：${input.estimatedChapterCount} 章。结合叙事需要安排开书人物，后续出场者可以留待正文引入。` : null,
       ]),
+    }),
+    createBlock({
+      id: "character_cast_essential_constraints",
+      group: "essential_constraints",
+      priority: 99,
+      required: true,
+      content: essentialConstraintLines.length > 0
+        ? joinLines(["【必需硬约束（不可忽略或越界）】", ...essentialConstraintLines])
+        : null,
     }),
     createBlock({
       id: "character_cast_project_context",
@@ -141,6 +216,7 @@ export function buildCharacterCastContextBlocks(input: CharacterCastContextBlock
         `第30章兑现：${input.bookContract.chapter30Payoff}`,
         `升级阶梯：${input.bookContract.escalationLadder}`,
         `关系主线：${input.bookContract.relationshipMainline}`,
+        redLines.length > 0 ? `绝对红线：\n${redLines.map((line) => `- ${line}`).join("\n")}` : null,
       ]) : null,
     }),
     createBlock({
@@ -251,6 +327,13 @@ export interface CharacterCastSupplementalContextBlocksInput {
 export function buildSupplementalCharacterContextBlocks(
   input: CharacterCastSupplementalContextBlocksInput,
 ): PromptContextBlock[] {
+  const forbiddenNames = (input.forbiddenNames ?? []).map((name) => name.trim()).filter(Boolean);
+  const essentialLines = [
+    toOptionalText(input.worldRules) ? `当前生效世界硬规则：${compactText(input.worldRules, 400)}` : null,
+    toOptionalText(input.worldStage) ? `当前世界舞台要点：${compactText(input.worldStage, 400)}` : null,
+    forbiddenNames.length > 0 ? `禁止复用的角色名：${forbiddenNames.slice(0, 30).join("、")}` : null,
+  ].filter((line): line is string => Boolean(line));
+
   const blocks = [
     createBlock({
       id: "supplemental_character_request",
@@ -265,6 +348,15 @@ export function buildSupplementalCharacterContextBlocks(
         input.requestedCountText,
         `用户额外说明：${toOptionalText(input.userPrompt) ?? "无"}`,
       ]),
+    }),
+    createBlock({
+      id: "supplemental_character_essential_constraints",
+      group: "essential_constraints",
+      priority: 99,
+      required: true,
+      content: essentialLines.length > 0
+        ? joinLines(["【必需硬约束（不可忽略或越界）】", ...essentialLines])
+        : null,
     }),
     createBlock({
       id: "supplemental_character_story_context",

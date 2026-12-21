@@ -12,7 +12,9 @@ import type {
   VolumePlanDocument,
   VolumePlanVersion,
   VolumePlanVersionSummary,
+  VolumeSyncDestructiveTargetConfirmation,
   VolumeSyncPreview,
+  WriteGuardSummary,
 } from "@ai-novel/shared/types/novel";
 import { apiClient } from "../client";
 
@@ -57,6 +59,7 @@ export async function generateNovelVolumes(
     draftVolumes?: VolumePlan[];
     draftWorkspace?: Partial<VolumePlanDocument>;
     slimResponse?: boolean;
+    polishChapterTitles?: boolean;
   },
   onProgress?: (progress: VolumeChapterListProgress) => void,
 ) {
@@ -139,6 +142,7 @@ export async function syncNovelVolumeChapters(
     volumes: VolumePlan[];
     preserveContent?: boolean;
     applyDeletes?: boolean;
+    confirmedDestructiveTargets?: VolumeSyncDestructiveTargetConfirmation[];
   },
 ) {
   const { data } = await apiClient.post<ApiResponse<VolumeSyncPreview>>(`/novels/${id}/volumes/sync-chapters`, payload);
@@ -147,5 +151,36 @@ export async function syncNovelVolumeChapters(
 
 export async function migrateLegacyVolumes(id: string) {
   const { data } = await apiClient.post<ApiResponse<VolumePlanDocument>>(`/novels/${id}/volumes/migrate-legacy`, {});
+  return data;
+}
+
+export interface PolishVolumeChapterTitlesResult {
+  workspace: VolumePlanDocument;
+  evaluatedCount: number;
+  polishedCount: number;
+  updatedOrders: number[];
+  skippedOrders?: Array<{
+    chapterOrder: number;
+    planId: string;
+    reason: string;
+  }>;
+  writeGuardSummary?: WriteGuardSummary;
+}
+
+export async function polishNovelVolumeChapterTitles(
+  id: string,
+  volumeId: string,
+  payload?: {
+    provider?: LLMProvider;
+    model?: string;
+    temperature?: number;
+    guidance?: string;
+    chapterOrders?: number[];
+  },
+) {
+  const { data } = await apiClient.post<ApiResponse<PolishVolumeChapterTitlesResult>>(
+    `/novels/${encodeURIComponent(id)}/volumes/${encodeURIComponent(volumeId)}/polish-chapter-titles`,
+    payload ?? {},
+  );
   return data;
 }

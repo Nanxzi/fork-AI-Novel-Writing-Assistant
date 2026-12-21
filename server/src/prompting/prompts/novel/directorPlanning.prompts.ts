@@ -6,6 +6,8 @@ import {
   type DirectorCorrectionPreset,
   type DirectorProjectContextInput,
 } from "@ai-novel/shared/types/novelDirector";
+import type { BookGoal } from "@ai-novel/shared/types/director/bookGoal";
+import type { WritingLanguage } from "@ai-novel/shared/types/novel";
 import type { StoryMacroPlan } from "@ai-novel/shared/types/storyMacro";
 import type { PromptAsset, PromptRenderContext } from "../../core/promptTypes";
 import { renderSelectedContextBlocks } from "../../core/renderContextBlocks";
@@ -19,12 +21,20 @@ import {
   directorBookContractSchema,
   directorCandidateSchema,
   directorCandidateResponseSchema,
+  directorDirectionContrastAuditSchema,
   directorDirectionPairSchema,
   directorPlannedCandidatesSchema,
   directorPlanBlueprintSchema,
 } from "../../../services/novel/director/runtime/novelDirectorSchemas";
 import { NOVEL_PROMPT_BUDGETS } from "./promptBudgetProfiles";
 import { candidateExpansionRules, directionPairRules } from "./opening/directionRules";
+
+export interface DirectorDirectionContrastRegenerationInput {
+  regenerateTarget: "B" | "both";
+  keepA?: { choice: string; engine: string };
+  overlapSummary: string;
+  rewriteInstruction: string;
+}
 
 export interface DirectorCandidatePromptInput {
   idea: string;
@@ -33,6 +43,16 @@ export interface DirectorCandidatePromptInput {
   batches: DirectorCandidateBatch[];
   presets: DirectorCorrectionPreset[];
   feedback?: string;
+  contrastRegeneration?: DirectorDirectionContrastRegenerationInput;
+}
+
+export interface DirectorDirectionContrastAuditInput {
+  idea: string;
+  context: DirectorProjectContextInput;
+  directions: {
+    A: { choice: string; engine: string };
+    B: { choice: string; engine: string };
+  };
 }
 
 export interface DirectorCandidatePatchPromptInput {
@@ -57,6 +77,8 @@ export interface DirectorBookContractPromptInput {
   context: DirectorProjectContextInput;
   candidate: DirectorCandidate;
   storyMacroPlan: StoryMacroPlan | null;
+  bookGoal?: BookGoal | null;
+  writingLanguage?: WritingLanguage;
   targetChapterCount: number;
 }
 
@@ -98,14 +120,35 @@ function formatLatestBatchDigest(batches: DirectorCandidateBatch[]): string {
   ].join("\n\n");
 }
 
-function candidateInputs(input: DirectorCandidatePromptInput, context: PromptRenderContext) {
-  return [
-    "【分层上下文】", renderSelectedContextBlocks(context),
-    "", "【项目上下文补充】", formatProjectContext(input.context) || "none",
-    "", "【上一轮候选】", formatLatestBatchDigest(input.batches),
-    "", "【预设修正】", formatPresetHints(input.presets),
-    "", "【自由修正意见】", input.feedback?.trim() || "none",
-  ].join("\n");
+function candidateInputs(
+  input: Pick<DirectorCandidatePromptInput, "idea" | "context" | "batches" | "presets" | "feedback">,
+  context: PromptRenderContext,
+) {
+  // Single source of truth (BUG-06): when context blocks are supplied and selected via contextPolicy,
+  // render them once without re-appending raw projectContext / latestBatch / presets / feedback.
+  if (context.blocks.length > 0) {
+    return [
+      "【分层上下文】",
+      renderSelectedContextBlocks(context),
+    ].join("\n");
+  }
+  const sections: string[] = [
+    "【起始想法】",
+    input.idea?.trim() || "none",
+    "",
+    "【项目上下文】",
+    formatProjectContext(input.context, { idea: input.idea }) || "none",
+  ];
+  if (input.batches.length > 0) {
+    sections.push("", "【上一轮候选】", formatLatestBatchDigest(input.batches));
+  }
+  if (input.presets.length > 0) {
+    sections.push("", "【预设修正】", formatPresetHints(input.presets));
+  }
+  if (input.feedback?.trim()) {
+    sections.push("", "【自由修正意见】", input.feedback.trim());
+  }
+  return sections.join("\n");
 }
 
 export const directorCandidatePromptV2: PromptAsset<
@@ -145,11 +188,70 @@ export const directorDirectionPairPrompt: PromptAsset<DirectorCandidatePromptInp
   render: (input, context) => [
     new SystemMessage([
       "你帮第一次写长篇的作者决定想写哪一种故事。此步只定两条方向，完整候选稍后分别展开。",
-      "两条路线都保留种子里的关键事实、作者指定的目标、身份、题材与主辅推进模式。A、B 地位相同，按下列要求构思。",
+      "两条路线必须严格遵守作者亲自指定或修改的硬约束、题材大类与主辅推进模式；对雷达或系统自动预填的示范开场、具体配角和示例承诺，两条路线可以彻底重构，严禁直接复刻同一场示范戏。",
+      "A、B 地位相同，且必须构成真正的互斥取舍：选了 A 就必须放弃 B 的核心矛盾、核心玩法或情绪调性，绝不能无冲突地合并成同一本书的第一卷和第二卷。",
       ...directionPairRules.map((rule) => context.slots?.text(rule.key) ?? rule.default),
       "换一批时吸收作者本轮要求并对照上一轮的路线。只输出包含 A、B 的 JSON，每项的 choice 写一句面向作者的方向选择，engine 写支撑整书的推进方式。",
     ].join("\n")),
-    new HumanMessage(candidateInputs(input, context)),
+    new HumanMessage([
+      candidateInputs(input, context),
+      ...(input.contrastRegeneration
+        ? [
+          "",
+          "【差异复核未通过——定向重做要求】",
+          `上一版两条方向被判同质化：${input.contrastRegeneration.overlapSummary}`,
+          ...(input.contrastRegeneration.rewriteInstruction
+            ? [`具体改写方向：${input.contrastRegeneration.rewriteInstruction}`]
+            : []),
+          ...(input.contrastRegeneration.regenerateTarget === "B" && input.contrastRegeneration.keepA
+            ? [
+              "本轮必须原样保留路线 A，只彻底重写路线 B，使 B 与 A 无法合并进同一本书：",
+              `锁定保留的路线 A：${JSON.stringify(input.contrastRegeneration.keepA)}`,
+            ]
+            : ["本轮请同时重写 A 与 B，在核心矛盾、主要对手、主角代价与读者期待上彻底拉开互斥分岔。"]),
+        ]
+        : []),
+    ].join("\n")),
+  ],
+};
+
+export const directorDirectionContrastAuditPrompt: PromptAsset<
+  DirectorDirectionContrastAuditInput,
+  typeof directorDirectionContrastAuditSchema._output
+> = {
+  id: "novel.director.direction_contrast_audit",
+  version: "v1",
+  taskType: "planner",
+  mode: "structured",
+  language: "zh",
+  management: { productPrompt: true, editModes: ["readonly"] },
+  contextPolicy: {
+    maxTokensBudget: NOVEL_PROMPT_BUDGETS.directorCandidates,
+    requiredGroups: ["idea_seed"],
+    preferredGroups: ["project_context"],
+    dropOrder: [],
+  },
+  outputSchema: directorDirectionContrastAuditSchema,
+  render: (input, context) => [
+    new SystemMessage([
+      "你是长篇小说开书方向差异审查编辑。你的任务是独立判断两条候选方向 A 与 B 是否真正值得作者二选一，而不是同一本书的近义改写。",
+      "",
+      "【核心判定标准】",
+      "1. 合并测试：试着把 A 和 B 合并成同一本小说的第一卷和第二卷（或同时推进的两条支线）。如果几乎不产生剧情冲突、主角不需要放弃另一条路线的核心目标或核心代价，就必须判定 mergeableIntoOneBook=true 且 distinctEnough=false。",
+      "2. 同义改写识别：如果两案共享相同的开篇事件、核心能力用法、外部倒计时和推进循环，只是把“领地建设”和“伙伴招募”或近义动词换了说法，必须判定 distinctEnough=false。",
+      "3. 真正的差异：两案应在核心矛盾、长期对手、能力玩法/代价、情绪调性（如温暖经营 vs 悬疑权谋）或终局方向中至少有两项形成互斥取舍。",
+      "4. 修复建议：若 distinctEnough=false，默认令 regenerateTarget=\"B\"（保留更有辨识度的一条作为 A，重写 B）；仅当两条都空泛或完全跑偏时令 regenerateTarget=\"both\"；通过时令 regenerateTarget=\"none\"。",
+      "5. rewriteInstruction 必须给出具体可执行的反向分岔建议（指出 B 应该换掉哪类核心冲突、对手或情绪调性），不写空话。",
+      "只输出严格 JSON，不要输出 Markdown 或额外解释。",
+    ].join("\n")),
+    new HumanMessage([
+      context.blocks.length > 0
+        ? `【项目上下文】\n${renderSelectedContextBlocks(context)}`
+        : `【起始想法】\n${input.idea?.trim() || "none"}\n\n【项目上下文】\n${formatProjectContext(input.context, { idea: input.idea }) || "none"}`,
+      "",
+      "【待审查的两条方向】",
+      JSON.stringify(input.directions, null, 2),
+    ].join("\n")),
   ],
 };
 
@@ -290,23 +392,10 @@ export const directorCandidatePatchPrompt: PromptAsset<
     new HumanMessage([
       "请基于以下上下文，对选中方案做定向修正。",
       "",
-      "【分层上下文】",
-      renderSelectedContextBlocks(context),
-      "",
-      "【项目上下文补充】",
-      formatProjectContext(input.context) || "none",
+      candidateInputs(input, context),
       "",
       "【当前选中方案】",
       formatCandidateDigest(input.candidate, 0),
-      "",
-      "【上一轮候选】",
-      formatLatestBatchDigest(input.batches),
-      "",
-      "【预设修正】",
-      formatPresetHints(input.presets),
-      "",
-      "【用户反馈】",
-      input.feedback.trim(),
       "",
       "【输出要求】",
       "- 只输出 1 套修正后的完整候选 JSON",
@@ -402,19 +491,19 @@ export const directorBookContractPrompt: PromptAsset<
   typeof directorBookContractSchema._output
 > = {
   id: "novel.director.book_contract",
-  version: "v1",
+  version: "v4",
   taskType: "planner",
   mode: "structured",
   language: "zh",
   contextPolicy: {
     maxTokensBudget: NOVEL_PROMPT_BUDGETS.directorBookContract,
     requiredGroups: ["book_contract", "idea_seed"],
-    preferredGroups: ["project_context", "macro_constraints"],
+    preferredGroups: ["book_goal", "whole_book_direction", "project_context", "macro_constraints"],
   },
   outputSchema: directorBookContractSchema,
   structuredOutputHint: {
     mode: "auto",
-    note: "absoluteRedLines 必须输出 2 到 6 条，超过 6 条时先合并相近禁区再输出。",
+    note: "absoluteRedLines 必须输出 2 到 6 条，每条用 { text, scope } 标明适用范围（全书规则用 \"whole_book\"，单阶段规则用 { \"stageId\": \"对应阶段 stageId\" }），超过 6 条时先合并相近禁区再输出。",
     example: {
       readingPromise: "示例：持续提供哪一种追读满足感。",
       protagonistFantasy: "示例：主角视角下最核心的代入爽点。",
@@ -425,9 +514,8 @@ export const directorBookContractPrompt: PromptAsset<
       escalationLadder: "示例：整本书的升级阶梯。",
       relationshipMainline: "示例：长期驱动推进的核心关系线。",
       absoluteRedLines: [
-        "示例禁区 1",
-        "示例禁区 2",
-        "示例禁区 3",
+        { text: "示例全书规则：炼丹与反制必须交代材料消耗与失败风险，不能靠万能外挂代打", scope: "whole_book" },
+        { text: "示例阶段规则：开篇阶段的反击须在宗门表面规矩内完成，避免提前引发全宗围剿", scope: { stageId: "stage-1" } },
       ],
     },
   },
@@ -445,10 +533,10 @@ export const directorBookContractPrompt: PromptAsset<
       "1. readingPromise 必须写清这本书持续给读者什么阅读满足，说明读者为什么会追下去。",
       "2. protagonistFantasy 必须写清主角视角下最核心的代入幻想或爽点承载，不要泛写成人设标签。",
       "3. coreSellingPoint 必须指出这本书最不可替代的主卖点，而不是多个卖点平均罗列。",
-      "4. chapter3Payoff、chapter10Payoff、chapter30Payoff 必须体现明确的连载兑现节奏，说明在对应阶段读者能拿到什么阶段性满足。",
-      "5. escalationLadder 必须体现整书主要升级阶梯或压力抬升路径，而不是抽象写‘越来越难’。",
-      "6. relationshipMainline 必须写清核心关系线如何驱动长期推进，不要只写人物关系现状。",
-      "7. absoluteRedLines 必须是明确禁区，能防止故事写歪、卖点跑偏或角色失真。",
+      "4. chapter3Payoff、chapter10Payoff、chapter30Payoff 必须体现明确的连载兑现节奏，说明在对应阶段读者能拿到什么阶段性满足；若总章数不足对应节点则按实际篇幅自然收束，不要强造注水承诺。",
+      "5. escalationLadder 必须同时对齐全书发展路线（whole_book_direction 的 roadmap）与全书目标（book_goal），明确区分开篇兑现、阶段转折与终局兑现：终局必须落到作者已锁定（[author_locked]）的主角最终状态、世界边界与终局核心对决——不要把第一阶段的局部满足感重复写成全书结局，也不要对固定单舞台、宗门经营或作者明确拒绝登顶的作品强行要求扩地图或刷战力。",
+      "6. relationshipMainline 必须写清核心关系线如何驱动长期推进，不要只写人物关系现状；若 book_goal 锁定了核心关系归宿（core_relationship_end），须自然通往该归宿。",
+      "7. absoluteRedLines 必须是明确禁区，能防止故事写歪、卖点跑偏或角色失真；每条须输出 { text, scope } 并由你自主判断适用范围：贯穿整本书的底线（如创作原则、核心代价机制、book_goal 中作者锁定的 avoid 方向）标 \"whole_book\"，仅适用于某阶段格局的约束（如“反击必须在宗门规则内”）标 { \"stageId\": \"对应 roadmap 的 stageId\" }。严禁在红线中写死「前 N 章不得……」「300 章前不能揭底」这类按章号锁死的禁令（信息揭示节奏放在发展路线阶段的完成依据中）。不得把 [ai_suggested] 暂定参考误写为不可打破的绝对禁令，也不要为未列出的留白维度捏造硬限制。",
       "",
       "【核心原则】",
       "1. Book Contract 必须足够短硬，能指导后续分卷、拆章、续写与审查。",

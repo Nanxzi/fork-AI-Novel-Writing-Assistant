@@ -32,6 +32,7 @@ import type { DirectorAutoApprovalConfig } from "./autoDirectorApproval.js";
 import type { DirectorIssuePolicy } from "./directorIssue.js";
 import type { DirectorRiskAssessment } from "./directorRisk.js";
 import type {DirectorVersion} from "./director/version.js";
+import type {BookGoal} from "./director/bookGoal.js";
 
 export const DIRECTOR_CORRECTION_PRESETS = [
   {
@@ -496,6 +497,7 @@ export interface DirectorTaskSeedPayloadSnapshot {
     completedAt: string;
   } | null;
   creativeCarryoverContract?: CreativeCarryoverContract | null;
+  bookGoal?: BookGoal | null;
 }
 
 export interface DirectorLLMOptions {
@@ -629,6 +631,8 @@ export interface DirectorProjectContextInput {
   marketBriefId?: string;
   /** 服务端根据 marketBriefId 解析，不接受客户端直接注入。 */
   marketBriefPrompt?: string;
+  /** 服务端根据作者改动与雷达种子对比生成的约束优先级说明（作者手改优先于雷达建议）。 */
+  openingConstraintGuidance?: string;
   title?: string;
   description?: string;
   targetAudience?: string;
@@ -659,6 +663,7 @@ export interface DirectorProjectContextInput {
   defaultChapterLength?: number;
   estimatedChapterCount?: number;
   userPreferredVolumeCount?: number;
+  polishChapterTitles?: boolean;
   projectStatus?: ProjectProgressStatus;
   storylineStatus?: ProjectProgressStatus;
   outlineStatus?: ProjectProgressStatus;
@@ -671,6 +676,7 @@ export interface DirectorProjectContextInput {
   referenceBookAnalysisSections?: BookAnalysisSectionKey[];
   referenceClosenessMode?: CreativeCarryoverClosenessMode;
   creativeCarryoverContract?: CreativeCarryoverContract | null;
+  bookGoal?: BookGoal | null;
 }
 
 export type DirectorWorldSetupMode = NonNullable<DirectorProjectContextInput["worldSetupMode"]>;
@@ -787,6 +793,7 @@ export interface DirectorConfirmRequest extends DirectorProjectContextInput, Dir
   issuePolicySource?: "global" | "novel";
   completionProfile?: DirectorCompletionProfile;
   creativeCarryoverContract?: CreativeCarryoverContract | null;
+  bookGoal?: BookGoal | null;
 }
 
 export interface DirectorPlanScene {

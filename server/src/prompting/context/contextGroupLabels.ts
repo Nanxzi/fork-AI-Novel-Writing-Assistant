@@ -32,6 +32,8 @@ const CONTEXT_GROUP_LABELS: Record<string, string> = {
   short_story_plan: "短篇计划",
   short_story_continuity: "短篇连续性",
   book_style: "本书写法",
+  book_goal: "全书目标",
+  whole_book_direction: "全书方向与路线",
   book_contract: "书级合约",
   chapter_boundary: "章节边界",
   chapter_mission: "章节任务",
@@ -71,4 +73,20 @@ const CONTEXT_GROUP_LABELS: Record<string, string> = {
 
 export function formatContextGroupLabel(group: string): string {
   return CONTEXT_GROUP_LABELS[group] ?? group;
+}
+
+export function resolveContextGroupLabel(keyOrId: string): string | null {
+  const normalized = keyOrId.trim();
+  if (!normalized) {
+    return null;
+  }
+  if (CONTEXT_GROUP_LABELS[normalized]) {
+    return CONTEXT_GROUP_LABELS[normalized];
+  }
+  for (const [key, label] of Object.entries(CONTEXT_GROUP_LABELS)) {
+    if (normalized.includes(key)) {
+      return label;
+    }
+  }
+  return null;
 }

@@ -3,7 +3,11 @@ import type {
   BookAnalysisSection,
   BookAnalysisSectionKey,
 } from "@ai-novel/shared/types/bookAnalysis";
-import { BOOK_ANALYSIS_SECTIONS, BOOK_ANALYSIS_STRUCTURED_FIELD_SPECS } from "@ai-novel/shared/types/bookAnalysis";
+import {
+  BOOK_ANALYSIS_DIRECT_RUN_CHARS,
+  BOOK_ANALYSIS_SECTIONS,
+  BOOK_ANALYSIS_STRUCTURED_FIELD_SPECS,
+} from "@ai-novel/shared/types/bookAnalysis";
 import { normalizeBookAnalysisTimelineNodes } from "@ai-novel/shared/utils/bookAnalysisTimeline";
 import {
   BOOK_ANALYSIS_FORESHADOWING_LIMIT,
@@ -16,7 +20,10 @@ import {
   CHAPTER_HEADING_REGEX,
   CHUNK_OVERLAP_CHARS,
   DEFAULT_ANALYSIS_TEMPERATURE,
+  DIRECT_MAX_SEGMENT_COUNT,
+  LONG_TARGET_SEGMENT_CHARS,
   MAX_ANALYSIS_MAX_TOKENS,
+  MAX_MIDDLE_REDUCE_GROUPS,
   MAX_SEGMENT_CHARS,
   MAX_SEGMENT_COUNT,
   MIN_ANALYSIS_MAX_TOKENS,
@@ -244,11 +251,65 @@ function detectChapterSegments(content: string): SourceSegment[] {
   return readableChapterCount >= MIN_CHAPTER_DETECTION_COUNT ? segments : [];
 }
 
-function mergeSegments(segments: SourceSegment[]): SourceSegment[] {
-  if (segments.length <= MAX_SEGMENT_COUNT) {
+function packAdjacentSegments(segments: SourceSegment[], maxCharsPerGroup: number): SourceSegment[] {
+  const packed: SourceSegment[] = [];
+  let group: SourceSegment[] = [];
+  let groupChars = 0;
+
+  const flush = () => {
+    if (group.length === 0) return;
+    if (group.length === 1) {
+      packed.push(group[0]);
+    } else {
+      const first = group[0];
+      const last = group[group.length - 1];
+      packed.push({
+        label: `${first.label} ~ ${last.label}`,
+        content: group.map((item) => item.content).join("\n\n"),
+      });
+    }
+    group = [];
+    groupChars = 0;
+  };
+
+  for (const segment of segments) {
+    const separatorChars = group.length > 0 ? 2 : 0;
+    if (group.length > 0 && groupChars + separatorChars + segment.content.length > maxCharsPerGroup) {
+      flush();
+    }
+    group.push(segment);
+    groupChars += (group.length > 1 ? 2 : 0) + segment.content.length;
+  }
+  flush();
+  return packed;
+}
+
+function mergeSegments(segments: SourceSegment[], totalChars: number): SourceSegment[] {
+  const isLongForm = totalChars > BOOK_ANALYSIS_DIRECT_RUN_CHARS;
+  const slotLimit = isLongForm ? MAX_SEGMENT_COUNT : DIRECT_MAX_SEGMENT_COUNT;
+  const targetSlots = isLongForm
+    ? Math.min(MAX_SEGMENT_COUNT, Math.max(DIRECT_MAX_SEGMENT_COUNT + 1, Math.ceil(totalChars / LONG_TARGET_SEGMENT_CHARS)))
+    : DIRECT_MAX_SEGMENT_COUNT;
+
+  if (segments.length <= targetSlots) {
     return segments;
   }
-  const groupSize = Math.ceil(segments.length / MAX_SEGMENT_COUNT);
+
+  // First pack adjacent short chapters up to the target char budget so e.g. 96 short chapters
+  // (~2k chars each, ~190k total) merge into ~14 balanced chapter-aligned segments instead of
+  // triggering 96 tiny LLM calls.
+  if (isLongForm) {
+    const targetPacked = packAdjacentSegments(segments, LONG_TARGET_SEGMENT_CHARS);
+    if (targetPacked.length <= slotLimit) {
+      return targetPacked;
+    }
+    const maxPacked = packAdjacentSegments(segments, MAX_SEGMENT_CHARS);
+    if (maxPacked.length <= slotLimit) {
+      return maxPacked;
+    }
+  }
+
+  const groupSize = Math.ceil(segments.length / slotLimit);
   const merged: SourceSegment[] = [];
   for (let index = 0; index < segments.length; index += groupSize) {
     const group = segments.slice(index, index + groupSize);
@@ -258,7 +319,7 @@ function mergeSegments(segments: SourceSegment[]): SourceSegment[] {
     const first = group[0];
     const last = group[group.length - 1];
     merged.push({
-      label: `${first.label} ~ ${last.label}`,
+      label: group.length === 1 ? first.label : `${first.label} ~ ${last.label}`,
       content: group.map((item) => item.content).join("\n\n"),
     });
   }
@@ -269,14 +330,17 @@ function splitIntoChunkSegments(normalized: string): SourceSegment[] {
   const charsPerAdditionalSegment = MAX_SEGMENT_CHARS - CHUNK_OVERLAP_CHARS;
   const coverageLimit = MAX_SEGMENT_CHARS + (MAX_SEGMENT_COUNT - 1) * charsPerAdditionalSegment;
   if (normalized.length > coverageLimit) {
-    throw new AppError("所选原文超过单次拆书可完整分析的范围。请缩小章节范围，或分批导入原文。", 400);
+    throw new AppError("所选原文超过单次拆书可完整分析的范围。请缩小章节范围，或分批导入原文。", 400, { uiMessage: { key: "serviceErrors:theSelectionIsTooLongToAnalyzeInOnePass" } });
   }
+  const isLongForm = normalized.length > BOOK_ANALYSIS_DIRECT_RUN_CHARS;
+  const slotLimit = isLongForm ? MAX_SEGMENT_COUNT : DIRECT_MAX_SEGMENT_COUNT;
+  const targetChars = isLongForm ? LONG_TARGET_SEGMENT_CHARS : TARGET_SEGMENT_CHARS;
   const segments: SourceSegment[] = [];
   let start = 0;
   while (start < normalized.length) {
-    const remainingSlots = MAX_SEGMENT_COUNT - segments.length - 1;
+    const remainingSlots = slotLimit - segments.length - 1;
     const minimumEnd = normalized.length - remainingSlots * charsPerAdditionalSegment;
-    const end = Math.min(Math.max(start + TARGET_SEGMENT_CHARS, minimumEnd), normalized.length);
+    const end = Math.min(Math.max(start + targetChars, minimumEnd), normalized.length);
     let boundary = end;
     if (end < normalized.length) {
       const candidate = normalized.lastIndexOf("\n", Math.min(start + MAX_SEGMENT_CHARS, normalized.length));
@@ -301,11 +365,43 @@ function splitIntoChunkSegments(normalized: string): SourceSegment[] {
 
 export function buildSourceSegments(content: string): SourceSegment[] {
   const normalized = normalizeText(content);
-  const chapterSegments = mergeSegments(detectChapterSegments(normalized));
+  const chapterSegments = mergeSegments(detectChapterSegments(normalized), normalized.length);
   if (chapterSegments.length > 0 && chapterSegments.every((segment) => segment.content.length <= MAX_SEGMENT_CHARS)) {
     return chapterSegments;
   }
   return splitIntoChunkSegments(normalized);
+}
+
+/**
+ * Partitions long-form raw notes (>12) for hierarchical stage reduction while preserving
+ * the first note (opening hooks) and last note (ending states / unresolved threads) verbatim.
+ */
+export function partitionNotesForHierarchicalMerge(notes: SourceNote[]): {
+  first: SourceNote;
+  middleGroups: Array<{ stageLabel: string; notes: SourceNote[] }>;
+  last: SourceNote;
+} | null {
+  if (notes.length <= DIRECT_MAX_SEGMENT_COUNT) {
+    return null;
+  }
+  const first = notes[0];
+  const last = notes[notes.length - 1];
+  const middle = notes.slice(1, -1);
+  const groupCount = Math.min(MAX_MIDDLE_REDUCE_GROUPS, Math.max(1, Math.ceil(middle.length / 2)));
+  const middleGroups: Array<{ stageLabel: string; notes: SourceNote[] }> = [];
+  for (let groupIndex = 0; groupIndex < groupCount; groupIndex += 1) {
+    const start = Math.floor((groupIndex * middle.length) / groupCount);
+    const end = Math.floor(((groupIndex + 1) * middle.length) / groupCount);
+    const slice = middle.slice(start, end);
+    if (slice.length === 0) continue;
+    const firstLabel = slice[0].sourceLabel;
+    const lastLabel = slice[slice.length - 1].sourceLabel;
+    const stageLabel = slice.length === 1
+      ? firstLabel
+      : `阶段 ${groupIndex + 1}（${firstLabel} ~ ${lastLabel}）`;
+    middleGroups.push({ stageLabel, notes: slice });
+  }
+  return { first, middleGroups, last };
 }
 
 function renderNoteField(label: string, values: string[]): string {

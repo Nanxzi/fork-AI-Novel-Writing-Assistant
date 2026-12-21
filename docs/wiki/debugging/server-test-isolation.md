@@ -10,7 +10,7 @@
 - `server/scripts/test-batches.json` 是共享进程批次的显式白名单。只有已经联合验证、不依赖独立模块缓存、全局环境或根钩子的测试才能登记；批次内部使用 `--test-isolation=none --test-concurrency=1`，未登记文件仍按文件隔离。真实 SQLite、环境改写、模块缓存替换和测试运行器自身的隔离夹具不得加入批次。清单缺失时运行器回退为全部按文件隔离，不能用隐式全量共享进程换取速度。
 - 清单中的 `serialFiles` 是有子进程超时或严格耗时断言的敏感文件清单。这些文件保持独立进程并串行执行，避免并行负载把既有 60/90 秒子进程超时或毫秒级性能断言变成偶发失败。
 - 文件参数以服务端工作目录为基准传相对路径。Windows 命令行存在长度限制，较长的 worktree 路径会使完整套件的绝对路径参数无法启动；启动失败必须输出 `spawnSync.error`，不能只返回一个空日志的失败码。
-- 需要真实 SQLite、执行迁移或启动数据库夹具的场景必须进入 `integrationTests`。是否属于集成测试取决于实际副作用；`gateService.test.js` 这类无 SQLite 后缀的文件也可能属于集成测试。
+- 需要真实 SQLite、执行迁移或启动数据库夹具的场景必须进入集成分组。`tests/e2e/` 下的 API 场景按目录自动归类，其他场景登记到 `integrationTests`。是否属于集成测试取决于实际副作用；`gateService.test.js` 这类无 SQLite 后缀的文件也可能属于集成测试。
 - 快速测试中的预期外部读写应通过测试端口隔离；不能用开发库补齐遗漏的桩。官方 runner 在加载测试模块前，通过 `scripts/testing/sqlite-preload.cjs` 为每个执行进程创建新的临时 SQLite 库，并复用 `initializeTemporarySqliteDatabase` / `ensureRuntimeDatabaseReady` 准备 schema。初始化只接受新临时目录中的不存在文件，绝不迁移继承的 `DATABASE_URL`。这为兼用替身与真实读取的测试提供确定的空表环境，不代替业务夹具或断言。
 - 进程隔离不等于数据库隔离：并发文件若继承同一个 URL，仍会共享写入和锁。每个文件进程使用自己的临时库；已审查的 `isolation=none` 批次共用该批次进程的库。协调进程也有独立临时库，绝不让默认 `dev.db` 成为隐式写入目标。临时路径通过 `[test-sqlite]` 输出，库保留供失败诊断。
 - preload 仅在官方普通 runner 的命令参数中启用，不通过 `NODE_OPTIONS` 扩散到任意子进程，不进入 `pg-live`。测试模块随后可显式设置自己的 `DATABASE_URL`，因此空库、迁移兼容性与损坏库 fixture 保留自己的前置条件。直接 `node --test` 不自动启用公共初始化；需要官方默认环境的定向运行可使用 runner 导出的 `runTestGroup`。
@@ -39,6 +39,8 @@
 
 发版 guard 与普通 runner 的职责不同：`scripts/desktop-release/guard.cjs` 创建隔离目录，向检查命令统一传入 SQLite URL，并在 `test:all` 前执行 `prisma:deploy`；普通 runner 的每个测试进程仍必须获得自己的新库，不能把 guard 的迁移当作并发隔离。测试初始化通过短生命周期 desktop 子进程复用运行时迁移，测试进程本身保留原有 runtime 模式；禁止为测试需要而修改 `createApp()` 或 web 启动的迁移策略。
 
+Windows 上若发布检查的 SQLite 文件尚不存在，Prisma 可能在迁移第一步只报告 `Schema engine error`。发布检查在每次新建的临时目录内以独占创建模式准备空文件，再由 Prisma 执行全部迁移。不得预填表结构、复用开发库或忽略部署错误。
+
 公共初始化解决的是普通套件的 schema 前置条件，不证明所有失败都是缺表。维护者应同时保留进程私有 schema、显式空库 fixture、继承 URL 不变和原业务断言的证据。`autoDirectorFollowUpActionExecutor.test.js` 与 `directorRunCommandService.test.js` 在相同编译产物、原测试代码下可用于比较空库与公共初始化环境；全量性能和 routes 超时仍需独立验收。
 
 测试运行器的回归应执行真实脚本，在临时目录创建受控测试文件，验证快速模式不执行数据库场景、集成模式仍执行这些场景，以及文件间全局状态不泄漏。只搜索脚本中的名单或参数不能证明执行行为。
@@ -47,10 +49,18 @@
 
 新导演套件通过只证明其覆盖的契约；服务端全套失败、超时或真实正文链路未验收时，仍须明确保留整体验收缺口。测试基础设施改动未触及生产源码时，可以复用同一提交下的已有构建，不必重复构建。
 
+### 长篇确定性联合仿真验证（#415 阶段四）
+
+- 针对长篇规模（默认 `30 / 100 / 300 / 1000 / 2000` 章五档，覆盖每档全规模非空正文与真实 `ManualChapterStore` / `DefaultNovelApplicationServices` / `ChapterPipelineFinalizationStore` / `executeBookEditOperations` / `DirectorWorker` 服务调用）的跨卷重名与多样性门禁、多阶段路线完整性、跨卷硬约束/世界规则/已核验声线原句留存、长距离 AI 改书影响预览与部分应用幂等性、人工编辑/人工锁定/已写正文三类保护、章节定稿边界中断重放，以及“完成优先继续 + 质量优先 `pause_for_manual` / `pendingManualRecovery` 不被 Worker 轮询清除并支持显式恢复同步”等契约，统一通过 `server/scripts/acceptance/issue415LongFormSimulation.cjs` 与隔离 SQLite 测试 `server/tests/directorNext/issue415Stage4LongFormSimulationSqlite.test.js` 复验（同时断言 `payoffSyncErrors === 0` 并记录上下文预算与裁剪遥测）。
+- 该套件运行在独立临时 SQLite 库中（禁止写入 `dev.db`），可直接通过 `node server/scripts/acceptance/issue415LongFormSimulation.cjs [--tiers 30,100,300,1000,2000] [--report <path>]` 输出各档耗时、峰值 RSS/Heap、上下文体量与写入计数报告。
+- 确定性仿真门禁不替代真实模型 2000 章采样与人工浏览器/四档字号交互验收；报告与交付结论必须显式区分已验证的确定性门禁与尚未执行的真实模型/人工界面验收。
+
 ## 相关模块
 
 - `server/scripts/run-tests.cjs`
 - `server/scripts/test-batches.json`
+- `server/scripts/acceptance/issue415LongFormSimulation.cjs`
+- `server/tests/directorNext/issue415Stage4LongFormSimulationSqlite.test.js`
 - `server/tests/testInfrastructure/runnerIsolation.test.js`
 - `server/tests/directorNext/steps/characterPersistence.test.js`
 - [章节可靠性隔离验证](./chapter-reliability-isolated-tests.md)

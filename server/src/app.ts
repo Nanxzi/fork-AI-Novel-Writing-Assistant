@@ -79,6 +79,7 @@ import { marketRadarService } from "./modules/marketRadar/application/MarketRada
 import { DirectorWorker } from "./workers/directorWorker";
 import { cleanupLogDirectory, resolveLogRetentionConfig } from "./platform/logging/logRetention";
 import { resolveLogsRoot } from "./runtime/appPaths";
+import { mountWebClient } from "./platform/deployment/webClient";
 
 getSharedNovelServices();
 registerNovelEventHandlers(novelEventBus);
@@ -262,12 +263,18 @@ export function createApp() {
     app.use("/api/director-next", bookEditAgentRouter());
     const { bookOpeningAgentRouter } = require("./app/director/bookOpeningAgent") as typeof import("./app/director/bookOpeningAgent");
     app.use("/api/director-next", bookOpeningAgentRouter());
+    const { bookGoalRouter } = require("./app/director/bookGoal") as typeof import("./app/director/bookGoal");
+    app.use("/api/director-next", bookGoalRouter());
+    const { volumeTensionCurveRouter } = require("./app/director/volumeTensionCurve") as typeof import("./app/director/volumeTensionCurve");
+    app.use("/api/director-next", volumeTensionCurveRouter());
   }
+
+  mountWebClient(app);
 
   app.use((_req, res) => {
     const response: ApiResponse<null> = {
       success: false,
-      error: "接口不存在。",
+      error: "接口不存在。", uiMessage: { key: "serviceErrors:routeEndpointMissing" },
     };
     res.status(404).json(response);
   });

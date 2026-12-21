@@ -19,6 +19,14 @@ export const creationTemplateInputs = {
   "novel.director.idea_constellation_options": { contextSummary: "〈开书设定〉" },
   "novel.director.idea_constellation_compose": { contextSummary: "〈开书设定〉", selectedSummary: "〈选中的故事元素〉" },
   "novel.director.direction_pair": opening,
+  "novel.director.direction_contrast_audit": {
+    idea: opening.idea,
+    context: opening.context,
+    directions: {
+      A: { choice: "〈第一条方向〉", engine: "〈方向一的推进方式〉" },
+      B: { choice: "〈第二条方向〉", engine: "〈方向二的推进方式〉" },
+    },
+  },
   "next-direction-pair": { ...opening, feedback: "〈换一批的要求〉",
     batches: [{ roundLabel: "〈上一轮〉", refinementSummary: "〈上一轮修改摘要〉", candidates: [candidate] }] },
   "novel.director.candidates": { ...opening, directions: {
@@ -49,6 +57,7 @@ export const creationTemplateInputs = {
   "novel.volume.beat_sheet": { targetChapterCount: 30 },
   "novel.volume.chapter_list": { novel: { characters: [{ id: "〈角色编号〉", name: "〈角色姓名〉", role: "〈角色身份〉" }] } },
   "novel.volume.chapter_title_repair": { issue: "〈章名重复句式〉", chapters: [{ chapterOrder: 1, title: "〈待改章名〉", summary: "〈本章已定情节〉" }], reservedTitles: ["〈其他章名〉"] },
+  "novel.volume.chapter_title_polish": { novelTitle: "〈作品名〉", genreName: "〈题材〉", styleTone: "〈叙事基调〉", volumeTitle: "〈当前卷名〉", chapters: [{ chapterOrder: 1, title: "〈待润色章名〉", summary: "〈本章已定情节〉" }], reservedTitles: ["〈其他章名〉"] },
   "novel.volume.chapter_execution_contract": { detailMode: "task_sheet" },
   "novel.volume.chapter_task_sheet_quality": { mode: "full_book_autopilot", candidate: {
     title: chapter.chapterTitle, purpose: "〈本章目标〉", taskSheet: "〈任务单〉", sceneCards: "〈场景安排〉" } },

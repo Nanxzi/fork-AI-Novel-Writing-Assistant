@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import type {
   BookEditChapterPlanField,
@@ -13,6 +12,7 @@ import type {
   BookEditWrittenChapterImpact,
   BookSteeringDirective,
 } from "@ai-novel/shared/types/director/bookEditAgent";
+import { formatScopedRedLinesForBookEdit, parseScopedRedLines } from "@ai-novel/shared/types/bookContractRedLines";
 import { normalizeWritingLanguage, type VolumePlanDocument, type WritingLanguage } from "@ai-novel/shared/types/novel";
 import { prisma } from "../../../db/prisma";
 import { AppError } from "../../../middleware/errorHandler";
@@ -20,6 +20,15 @@ import { readPreservedChapterFields } from "../../../modules/planning/outline/op
 import type { BookEditAgentRawOutput } from "../../../prompting/prompts/novel/director/bookEditAgent.prompt";
 import { normalizeVolumeWorkspaceDocument } from "../../../services/novel/volume/volumeWorkspaceDocument";
 import { normalizeWorldStructuredData } from "../../../services/world/worldStructure";
+import {
+  extractBookEditCrossStageContext,
+  formatBookEditCrossStageLines,
+  type BookEditCrossStageContext,
+} from "./executors/worldCrossStageContext";
+import {
+  resolveBookGoalOperation,
+  resolveBookRoadmapOperation,
+} from "./executors/bookGoalExecutor";
 import { directorVolumeChapterPlanFilter } from "../planning";
 import {
   formatPayoffLedgerBeforeSummary,
@@ -27,6 +36,26 @@ import {
 } from "./executors/ledgerExecutors";
 import { fingerprintOutlineChapterReplacement, fingerprintOutlineRange, formatOutlineRangeBeforeSummary } from "./executors/outlineRangeExecutor";
 import { readBookSteeringDirectives } from "./steeringDirectives";
+import { enrichResolvedBookEditPlan, type RawOperationImpactMeta } from "./planImpactResolver";
+import {
+  CHAPTER_PLAN_FIELD_LABELS,
+  CHARACTER_FIELD_LABELS,
+  CONTRACT_FIELD_LABELS,
+  VOLUME_FIELD_LABELS,
+  WORLD_FIELD_LABELS,
+  buildPendingCharacterIndex,
+  fingerprintBookEditProse,
+  formatCharacterRelationBeforeSummary,
+  formatWorldForceBeforeSummary,
+  isValidBookEditCastRole,
+  isValidBookEditGender,
+} from "./snapshotFormatters";
+
+export {
+  fingerprintBookEditProse,
+  formatCharacterRelationBeforeSummary,
+  formatWorldForceBeforeSummary,
+};
 
 export interface BookEditSnapshot {
   novelId: string;
@@ -34,6 +63,7 @@ export interface BookEditSnapshot {
   description: string;
   writingLanguage: WritingLanguage;
   estimatedChapterCount: number | null;
+  activeVolumeVersionId?: string | null;
   bookContract: Record<BookEditContractField, string> | null;
   world: {
     id: string;
@@ -119,107 +149,11 @@ export interface BookEditSnapshot {
   preservedChapterFields?: Record<string, string[]>;
   totalPayoffCount?: number;
   totalResourceCount?: number;
+  crossStageContext?: BookEditCrossStageContext;
 }
-
-const CONTRACT_FIELD_LABELS: Record<BookEditContractField, string> = {
-  readingPromise: "阅读承诺",
-  protagonistFantasy: "主角期待感",
-  coreSellingPoint: "核心卖点",
-  chapter3Payoff: "前 3 章爽点",
-  chapter10Payoff: "前 10 章爽点",
-  chapter30Payoff: "前 30 章爽点",
-  escalationLadder: "升级与递进阶梯",
-  relationshipMainline: "核心关系主线",
-  absoluteRedLines: "创作红线",
-};
-
-const CHARACTER_FIELD_LABELS: Record<BookEditCharacterField, string> = {
-  role: "角色定位",
-  storyFunction: "剧情职能",
-  personality: "性格特征",
-  background: "背景经历",
-  outerGoal: "外在目标",
-  innerNeed: "内在需求",
-  fear: "核心恐惧",
-  secret: "隐藏秘密",
-  moralLine: "道德底线",
-  appearance: "外貌特征",
-  voiceTexture: "说话口吻",
-  currentGoal: "当前阶段目标",
-};
-
-const VOLUME_FIELD_LABELS: Record<BookEditVolumeField, string> = {
-  title: "卷名",
-  summary: "卷摘要",
-  mainPromise: "本卷主承诺",
-  escalationMode: "升级方式",
-  protagonistChange: "主角成长变化",
-  climax: "本卷高潮",
-  nextVolumeHook: "下卷钩子",
-};
-
-const CHAPTER_PLAN_FIELD_LABELS: Record<BookEditChapterPlanField, string> = {
-  title: "章节标题",
-  summary: "章节摘要",
-  purpose: "章节作用",
-  taskSheet: "章节任务单",
-  mustAvoid: "本章避坑要求",
-};
-
-const WORLD_FIELD_LABELS: Record<BookEditWorldField, string> = {
-  title: "世界名称",
-  summary: "世界总览",
-  identity: "世界定位",
-  tone: "世界基调",
-  coreConflict: "核心矛盾",
-  rulesSummary: "运行规则与力量体系",
-};
 
 function parseRedLines(json: string | null | undefined): string {
-  if (!json) return "";
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    if (Array.isArray(parsed)) {
-      return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0).join("\n");
-    }
-  } catch {
-    return "";
-  }
-  return "";
-}
-
-export function formatWorldForceBeforeSummary(force: {
-  name?: string | null;
-  type?: string | null;
-  summary?: string | null;
-  pressure?: string | null;
-  currentObjective?: string | null;
-}): string {
-  const parts = [
-    force.type?.trim() ? `类型：${force.type.trim()}` : "",
-    force.summary?.trim() ? `简介：${force.summary.trim()}` : "",
-    force.pressure?.trim() ? `施压：${force.pressure.trim()}` : "",
-    force.currentObjective?.trim() ? `目标：${force.currentObjective.trim()}` : "",
-  ].filter(Boolean).join("；");
-  return parts || (force.name?.trim() ?? "");
-}
-
-export function formatCharacterRelationBeforeSummary(rel: {
-  surfaceRelation?: string | null;
-  dynamicLabel?: string | null;
-  hiddenTension?: string | null;
-  nextTurnPoint?: string | null;
-}): string {
-  return [
-    rel.surfaceRelation?.trim() ? `表面关系：${rel.surfaceRelation.trim()}` : "",
-    rel.dynamicLabel?.trim() ? `关系定位：${rel.dynamicLabel.trim()}` : "",
-    rel.hiddenTension?.trim() ? `暗流张力：${rel.hiddenTension.trim()}` : "",
-    rel.nextTurnPoint?.trim() ? `下个转折：${rel.nextTurnPoint.trim()}` : "",
-  ].filter(Boolean).join("；");
-}
-
-export function fingerprintBookEditProse(content: string): string {
-  return createHash("sha256").update(content).digest("hex");
+  return formatScopedRedLinesForBookEdit(parseScopedRedLines(json, 20));
 }
 
 function cleanStr(value: string | null | undefined): string {
@@ -240,6 +174,7 @@ export async function loadBookEditSnapshot(
     where: { id: novelId },
     include: {
       bookContract: true,
+      storyMacroPlan: { select: { decompositionJson: true, constraintEngineJson: true, stateJson: true } },
       novelWorld: true,
       world: true,
       characters: { orderBy: { createdAt: "asc" } },
@@ -256,13 +191,13 @@ export async function loadBookEditSnapshot(
       },
     },
   });
-  if (!novel) throw new AppError("小说不存在。", 404);
+  if (!novel) throw new AppError("小说不存在。", 404, { uiMessage: { key: "serviceErrors:bookNotFound" } });
 
   const [version, directives, relationRows, payoffRows, totalPayoffCount, resourceRows, totalResourceCount, outlineBinding, preservedFieldsMap] = await Promise.all([
     db.volumePlanVersion.findFirst({
       where: { novelId, status: "active" },
       orderBy: { version: "desc" },
-      select: { contentJson: true },
+      select: { id: true, contentJson: true },
     }),
     readBookSteeringDirectives(novelId, db),
     db.characterRelation.findMany({
@@ -323,6 +258,9 @@ export async function loadBookEditSnapshot(
     name: character.name,
     fields: {
       role: character.role ?? "",
+      castRole: character.castRole ?? "",
+      gender: character.gender ?? "",
+      relationToProtagonist: character.relationToProtagonist ?? "",
       storyFunction: character.storyFunction ?? "",
       personality: character.personality ?? "",
       background: character.background ?? "",
@@ -496,6 +434,7 @@ export async function loadBookEditSnapshot(
     description: novel.description ?? "",
     writingLanguage: normalizeWritingLanguage(novel.writingLanguage),
     estimatedChapterCount: novel.estimatedChapterCount ?? null,
+    activeVolumeVersionId: version?.id ?? null,
     bookContract,
     world,
     directives,
@@ -510,6 +449,12 @@ export async function loadBookEditSnapshot(
     preservedChapterFields,
     totalPayoffCount,
     totalResourceCount,
+    crossStageContext: extractBookEditCrossStageContext({
+      bookGoalJson: novel.bookGoalJson,
+      storySliceJson: novel.novelWorld ? novel.novelWorld.storySliceJson : novel.storyWorldSliceJson,
+      generationPolicyJson: novel.novelWorld?.generationPolicyJson,
+      storyMacroPlan: novel.storyMacroPlan,
+    }),
   };
 }
 
@@ -529,6 +474,10 @@ export function renderBookEditSnapshotText(snapshot: BookEditSnapshot): string {
         .filter(([, v]) => v.trim().length > 0)
         .map(([k, v]) => (isEn ? `- ${k}: ${clip(v, 220)}` : `- ${CONTRACT_FIELD_LABELS[k]}（${k}）：${clip(v, 220)}`)),
     );
+  }
+  const crossStageLines = formatBookEditCrossStageLines(snapshot.crossStageContext, isEn);
+  if (crossStageLines.length > 0) {
+    sections.push(...crossStageLines);
   }
 
   if (snapshot.world) {
@@ -578,7 +527,7 @@ export function renderBookEditSnapshotText(snapshot: BookEditSnapshot): string {
       isEn ? "Characters:" : "角色档案：",
       ...snapshot.characters.slice(0, 24).map(c => {
         const details = (Object.entries(c.fields) as Array<[BookEditCharacterField, string]>)
-          .filter(([k, v]) => Boolean(v.trim()) && ["role", "storyFunction", "personality", "outerGoal", "currentGoal", "secret", "moralLine", "voiceTexture"].includes(k))
+          .filter(([k, v]) => Boolean(v.trim()) && ["role", "castRole", "gender", "relationToProtagonist", "storyFunction", "personality", "outerGoal", "currentGoal", "secret", "moralLine", "voiceTexture"].includes(k))
           .map(([k, v]) => (isEn ? `${k}=${clip(v, 80)}` : `${CHARACTER_FIELD_LABELS[k]}：${clip(v, 80)}`))
           .join("｜");
         return `- [characterId=${c.id}] ${c.name}：${details}`;
@@ -713,7 +662,9 @@ export function resolveRawOutputToBookEditPlan(
   const maxWrittenOrder = snapshot.writtenChapters.reduce((max, ch) => Math.max(max, ch.order), 0);
 
   const operations: BookEditOperation[] = [];
+  const rawMetaByOpId = new Map<string, RawOperationImpactMeta>();
   const impactMap = new Map<string, BookEditWrittenChapterImpact>();
+  const pendingCharacters = buildPendingCharacterIndex(raw.operations, snapshot.characters);
 
   for (const rawImpact of raw.writtenChapterImpacts) {
     const written = writtenById.get(rawImpact.chapterId);
@@ -731,6 +682,34 @@ export function resolveRawOutputToBookEditPlan(
   for (const op of raw.operations) {
     seq += 1;
     const id = `op_${seq}`;
+    rawMetaByOpId.set(id, op);
+    if (op.targetType === "book_goal") {
+      const resolved = resolveBookGoalOperation({
+        id,
+        field: op.field,
+        after: op.after,
+        source: op.source,
+        reason: op.reason,
+        currentGoal: snapshot.crossStageContext?.bookGoal,
+      });
+      if (resolved) operations.push(resolved);
+      continue;
+    }
+
+    if (op.targetType === "book_roadmap") {
+      const resolved = resolveBookRoadmapOperation({
+        id,
+        stageScopeMode: op.stageScopeMode,
+        bookBounds: op.bookBounds,
+        stages: op.stages,
+        reason: op.reason,
+        currentRoadmap: snapshot.crossStageContext?.macroRoadmap,
+        isEn: snapshot.writingLanguage === "en",
+      });
+      if (resolved) operations.push(resolved);
+      continue;
+    }
+
     if (op.targetType === "book_contract") {
       if (!snapshot.bookContract) continue;
       const before = snapshot.bookContract[op.field] ?? "";
@@ -753,6 +732,8 @@ export function resolveRawOutputToBookEditPlan(
       if (!target) continue;
       const before = target.fields[op.field] ?? "";
       const after = op.after.trim();
+      if (op.field === "castRole" && after && !isValidBookEditCastRole(after)) continue;
+      if (op.field === "gender" && after && !isValidBookEditGender(after)) continue;
       if (before.trim() === after) continue;
       operations.push({
         id,
@@ -895,14 +876,18 @@ export function resolveRawOutputToBookEditPlan(
     }
 
     if (op.targetType === "character_create") {
+      if (!pendingCharacters.acceptedOpIds.has(id)) continue;
       const name = cleanStr(op.name);
-      if (!name) continue;
-      if (snapshot.characters.some(c => c.name.trim() === name)) continue;
+      const castRole = op.castRole && isValidBookEditCastRole(op.castRole) ? op.castRole : undefined;
+      const gender = op.gender && isValidBookEditGender(op.gender) ? op.gender : undefined;
       operations.push({
         id,
         targetType: "character_create",
         name,
         role: cleanStr(op.role) || "配角",
+        ...(castRole ? { castRole } : {}),
+        ...(gender ? { gender } : {}),
+        relationToProtagonist: cleanStr(op.relationToProtagonist),
         storyFunction: cleanStr(op.storyFunction),
         personality: cleanStr(op.personality),
         background: cleanStr(op.background),
@@ -916,17 +901,30 @@ export function resolveRawOutputToBookEditPlan(
     }
 
     if (op.targetType === "character_relation") {
-      const sourceChar = charById.get(op.sourceCharacterId);
-      const targetChar = charById.get(op.targetCharacterId);
+      const sourceChar = pendingCharacters.resolveEndpoint(op.sourceCharacterId, charById);
+      const targetChar = pendingCharacters.resolveEndpoint(op.targetCharacterId, charById);
       if (!sourceChar || !targetChar || sourceChar.id === targetChar.id) continue;
-      const existingById = op.relationId ? relationById.get(op.relationId) : undefined;
-      const existingByPair = (snapshot.characterRelations ?? []).find(rel =>
-        (rel.sourceCharacterId === sourceChar.id && rel.targetCharacterId === targetChar.id)
-        || (rel.sourceCharacterId === targetChar.id && rel.targetCharacterId === sourceChar.id),
-      );
+      const hasPendingEndpoint = Boolean(sourceChar.pendingOpId || targetChar.pendingOpId);
+      const existingById = !hasPendingEndpoint && op.relationId ? relationById.get(op.relationId) : undefined;
+      const existingByPair = !hasPendingEndpoint
+        ? (snapshot.characterRelations ?? []).find(rel =>
+          (rel.sourceCharacterId === sourceChar.id && rel.targetCharacterId === targetChar.id)
+          || (rel.sourceCharacterId === targetChar.id && rel.targetCharacterId === sourceChar.id),
+        )
+        : undefined;
       const existing = existingById ?? existingByPair;
-      const action: "add" | "update" = existing ? "update" : op.action;
+      const action: "add" | "update" = hasPendingEndpoint ? "add" : (existing ? "update" : op.action);
       if (action === "update" && !existing) continue;
+      if (hasPendingEndpoint) {
+        const currentMeta = rawMetaByOpId.get(id) ?? {};
+        const mergedDeps = new Set<string>();
+        if (sourceChar.pendingOpId) mergedDeps.add(sourceChar.pendingOpId);
+        if (targetChar.pendingOpId) mergedDeps.add(targetChar.pendingOpId);
+        for (const dep of currentMeta.dependsOn ?? []) {
+          mergedDeps.add(dep);
+        }
+        rawMetaByOpId.set(id, { ...currentMeta, dependsOn: [...mergedDeps] });
+      }
       const beforeParts = existing
         ? formatCharacterRelationBeforeSummary(existing)
         : undefined;
@@ -1253,26 +1251,26 @@ export function resolveRawOutputToBookEditPlan(
     return null;
   }
 
-  return {
+  const basePlan: BookEditPlan = {
     planId,
-    summary: raw.planSummary.trim() || (
-      operations.length > 0
-        ? (snapshot.writingLanguage === "en"
-          ? `Proposed ${operations.length} book edit(s)`
-          : `共整理 ${operations.length} 项修改建议`)
-        : suggestedActions.length > 0
-          ? (snapshot.writingLanguage === "en"
-            ? "Suggested workflow actions"
-            : "建议的快捷推进动作")
-          : (snapshot.writingLanguage === "en"
-            ? "Verified book evidence"
-            : "已查阅本书相关资料")
-    ),
+    summary: raw.planSummary.trim() || (operations.length > 0
+      ? (snapshot.writingLanguage === "en" ? `Proposed ${operations.length} book edit(s)` : `共整理 ${operations.length} 项修改建议`)
+      : suggestedActions.length > 0
+        ? (snapshot.writingLanguage === "en" ? "Suggested workflow actions" : "建议的快捷推进动作")
+        : (snapshot.writingLanguage === "en" ? "Verified book evidence" : "已查阅本书相关资料")),
     operations,
     writtenChapterImpacts,
     appliedOperationIds: [],
     status: "proposed",
+    ...(snapshot.activeVolumeVersionId ? { sourceVolumeVersionId: snapshot.activeVolumeVersionId } : {}),
     ...(inspectedSources.length > 0 ? { inspectedSources } : {}),
     ...(suggestedActions.length > 0 ? { suggestedActions } : {}),
   };
+  return enrichResolvedBookEditPlan({
+    plan: basePlan,
+    rawMetaByOpId,
+    rawPreservedSummary: raw.preservedSummary,
+    crossStageContext: snapshot.crossStageContext,
+    isEn: snapshot.writingLanguage === "en",
+  });
 }

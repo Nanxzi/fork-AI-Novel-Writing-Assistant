@@ -60,11 +60,51 @@ export const novelExamples: Record<string, unknown> = {
     catalogText: "〈题材、故事模式与参考作品〉", currentBriefText: "〈当前开书方案〉",
     history: [], requestText: "我想写一个守夜人发现故乡秘密的故事。",
   },
+  "novel.director.book_goal.organize@v1": {
+    authorStatement: "希望主角最终离开宗门走向更大世界，查清残魂来历并站上丹道巅峰，不要无脑后宫。",
+    bookContextText: "〈书名、题材、预计章数与故事核心〉",
+  },
+  "novel.director.book_ending_options@v3": {
+    bookContextText: "〈书名、题材、预计章数、核心冲突与主角成长线〉",
+    currentEndingIdea: "想看主角靠炼丹一步步翻身，但结局格局还没想好。",
+  },
+  "novel.director.book_opening_trial_scene@v1": {
+    briefText: "〈当前开书方案〉",
+    pov: "third_limited",
+    pacing: "balanced",
+    targetWords: 450,
+    scenePrompt: "〈指定试写场景〉",
+  },
+  "novel.director.batch_stage_summary@v2": {
+    book: {
+      title: "〈书名〉",
+      premise: "〈故事前提〉",
+      targetChapterCount: 120,
+      characterNames: ["〈角色名〉"],
+    },
+    range: { from: 1, to: 3 },
+    coverageNote: null,
+    previousChapterEnding: null,
+    chapters: [{
+      order: 1,
+      title: "〈章节标题〉",
+      wordCount: 2800,
+      isExcerpted: false,
+      prose: "〈本章正文〉",
+      planSummary: "〈细纲摘要〉",
+      purpose: "〈本章目的〉",
+      taskSheet: null,
+      sceneCards: null,
+      mustAvoid: null,
+      hook: "〈章末钩子〉",
+      expectation: null,
+    }],
+  },
   "novel.director.book_edit_research@v1": {
     snapshotText: "〈本书现有进度与创作资料〉", history: [],
     requestText: "核对第一章藏起的钥匙是否与后面的情节一致。",
   },
-  "novel.director.book_edit_agent@v1": {
+  "novel.director.book_edit_agent@v5": {
     snapshotText: "〈本书现有进度与创作资料〉", researchContext: "〈核对后的章节事实〉", history: [],
     requestText: "把钥匙的伏笔安排进下一章，保留已经写完的正文。",
   },
@@ -174,7 +214,7 @@ export const novelExamples: Record<string, unknown> = {
     },
   },
   "novel.director.manual_edit_impact@v1": { editInventory: { changedChapters: [{ chapterId: "〈章节编号〉", relatedArtifactIds: ["〈关联产物编号〉"] }] } },
-  "novel.story_macro.field_regeneration@v1": {
+  "novel.story_macro.field_regeneration@v2": {
     field: "expanded_premise",
     storyInput: "〈故事输入〉",
     expansion: {
@@ -211,7 +251,7 @@ export const novelExamples: Record<string, unknown> = {
   "novel.character.dialogue.turn@v1": {},
   "novel.volume.chapter_purpose@v3": { detailMode: "purpose" },
   "novel.volume.chapter_boundary@v1": { detailMode: "purpose" },
-  "novel.volume.chapter_task_sheet@v4": { detailMode: "purpose" },
+  "novel.volume.chapter_task_sheet@v6": { detailMode: "purpose" },
   "novel.volume.rebalance.adjacent@v1": {},
   "novel.characterDynamics.chapterExtract@v1": {
     novelTitle: "〈书名〉",

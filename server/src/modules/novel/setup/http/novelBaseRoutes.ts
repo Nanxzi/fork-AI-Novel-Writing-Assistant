@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { WRITING_LANGUAGES } from "@ai-novel/shared/types/novel";
 import { createManualWorkflowNovel } from "../application/createManualWorkflowNovel";
 import type { Router } from "express";
@@ -19,7 +20,7 @@ import { KnowledgeService } from "../../../../services/knowledge/KnowledgeServic
 import { novelCreateResourceRecommendationService } from "../../../../services/novel/NovelCreateResourceRecommendationService";
 import type { NovelApplicationServices } from "../../../../services/novel/application/NovelApplicationContracts";
 import { resolveCurrentDirectorTask } from "../../../../services/novel/director/state";
-import { readNovelBookDirector } from "../../../../services/novel/catalog";
+import { readNovelBookDirector, readNovelHomeOverview } from "../../../../services/novel/catalog";
 import { projectBookCompletion, readBookCompletionActivity } from "../../../../services/novel/production/completion";
 import { readActiveManuscriptChapters } from "../../manuscript/application/ManuscriptIsolation";
 
@@ -230,7 +231,7 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
       const {manualWorkflowTaskId, ...createInput} = createNovelSchema.parse(req.body);
       const directorVersion = createInput.narrativeForm === "short_story" ? undefined
         : createInput.directorVersion ?? (directorV2Available() ? "v2" : "v1");
-      if (directorVersion === "v2" && !directorV2Available()) throw new AppError("导演 V2 未启用，请选择导演 V1。", 409);
+      if (directorVersion === "v2" && !directorV2Available()) throw new AppError("导演 V2 未启用，请选择导演 V1。", 409, { uiMessage: { key: "serviceErrors:directorV2IsDisabledSelectDirectorV1" } });
       const resolveInput = async () => {
         const foundation = await novelCreateResourceRecommendationService.resolveRequired(createInput);
         return {...createInput, directorVersion, genreId: foundation.genreId,
@@ -266,6 +267,19 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
     }
   });
 
+  router.get("/home-overview", async (_req, res, next) => {
+    try {
+      const data = await readNovelHomeOverview();
+      res.status(200).json({
+        success: true,
+        data,
+        message: "获取首页创作概览成功。",
+      } satisfies ApiResponse<typeof data>);
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.get("/:id", validate({ params: idParamsSchema }), async (req, res, next) => {
     try {
       const { id } = req.params as z.infer<typeof idParamsSchema>;
@@ -273,7 +287,7 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
       if (!book) {
         res.status(404).json({
           success: false,
-          error: "小说不存在。",
+          error: "小说不存在。", uiMessage: { key: "serviceErrors:bookNotFound" },
         } satisfies ApiResponse<null>);
         return;
       }
@@ -306,6 +320,7 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
           directorEpoch: true,
           narrativeForm: true,
           manuscriptProject: { select: { id: true } },
+          worldId: true,
           world: {
             select: {
               name: true,
@@ -367,7 +382,7 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
         },
       });
       if (!novel) {
-        res.status(404).json({ success: false, error: "小说不存在。" } satisfies ApiResponse<null>);
+        res.status(404).json({ success: false, error: "小说不存在。", uiMessage: { key: "serviceErrors:bookNotFound" } } satisfies ApiResponse<null>);
         return;
       }
       const currentTask = await resolveCurrentDirectorTask(id);
@@ -441,7 +456,17 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
         const isCompleted = chapter.chapterStatus === "completed"
           || chapter.generationState === "approved"
           || chapter.generationState === "published";
-        const content = chapter.content?.trim() || null;
+        const rawContent = chapter.content ?? "";
+        const hasContent = Boolean(rawContent.trim());
+        const content = hasContent ? rawContent.trim() : null;
+        const contentHash = hasContent
+          ? createHash("sha256").update(rawContent).digest("hex")
+          : null;
+        const updatedAtIso = chapter.updatedAt.toISOString();
+        const contentVersion = createHash("sha256")
+          .update(JSON.stringify(["chapter-version:v1", chapter.order, chapter.title, contentHash ?? "empty", updatedAtIso]))
+          .digest("hex")
+          .slice(0, 24);
         const qualityDebt = content ? readChapterQualityDebtDetails(chapter.riskFlags) : null;
         const requiresReplan = hasChapterQualityLoopReplanRequiredRiskFlags(chapter.riskFlags);
         const status: SimpleCreationShelfProjection["chapters"][number]["status"] = requiresReplan
@@ -466,7 +491,11 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
           status,
           wordCount: content ? Array.from(content).length : 0,
           content,
-          updatedAt: chapter.updatedAt.toISOString(),
+          hasContent,
+          contentAvailability: hasContent ? "loaded" : "empty",
+          contentHash,
+          contentVersion,
+          updatedAt: updatedAtIso,
           qualityDebt,
         };
       });
@@ -477,6 +506,10 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
           title: novel.title,
           creationExperience: novel.creationExperience,
           estimatedChapterCount: novel.estimatedChapterCount,
+          directorVersion: novel.directorVersion === "v1" ? "v1" : "v2",
+          directorEpoch: novel.directorEpoch ?? 0,
+          activeManuscriptProjectId: novel.manuscriptProject?.id ?? null,
+          worldId: novel.worldId ?? null,
         },
         progress: {
           directorTaskId: task?.id ?? null,
@@ -588,7 +621,7 @@ export function registerNovelBaseRoutes(input: RegisterNovelBaseRoutesInput): vo
         if (!current) {
           res.status(404).json({
             success: false,
-            error: "小说不存在。",
+            error: "小说不存在。", uiMessage: { key: "serviceErrors:bookNotFound" },
           } satisfies ApiResponse<null>);
           return;
         }

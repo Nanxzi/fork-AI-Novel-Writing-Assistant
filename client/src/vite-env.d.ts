@@ -22,12 +22,14 @@ interface Window {
     appVersion?: string;
     isPortable?: boolean;
     updateChannel?: string;
-    uiLocale?: "zh-CN" | "en";
+    uiLocale?: import("./i18n/locale").UiLocale;
+    uiFontSize?: import("./components/theme/uiFontSize").UiFontSize;
   };
   __AI_NOVEL_DESKTOP__?: {
     getDismissedOnboardingTips?: () => Promise<string[]>;
     dismissOnboardingTip?: (storageKey: string) => Promise<string[]>;
-    setUiLocale?: (locale: "zh-CN" | "en") => Promise<boolean>;
+    setUiLocale?: (locale: import("./i18n/locale").UiLocale) => Promise<boolean>;
+    setUiFontSize?: (size: import("./components/theme/uiFontSize").UiFontSize) => Promise<boolean>;
     getBootstrapSnapshot?: () => Promise<{
       state: "launching" | "starting-server" | "loading-ui" | "ready" | "error";
       stage: string;
@@ -74,6 +76,22 @@ interface Window {
       updatedAt: string;
       lastCheckedAt: string | null;
     }>;
+    getLanAccessSnapshot?: () => Promise<{
+      supported: boolean;
+      enabled: boolean;
+      running: boolean;
+      restartRequired: boolean;
+      url: string | null;
+      accessToken: string | null;
+    }>;
+    setLanAccessEnabled?: (enabled: boolean) => Promise<{
+      supported: boolean;
+      enabled: boolean;
+      running: boolean;
+      restartRequired: boolean;
+      url: string | null;
+      accessToken: string | null;
+    }>;
     subscribeUpdaterStatus?: (
       listener: (snapshot: {
         status: "disabled" | "idle" | "checking" | "update-available" | "downloading" | "downloaded" | "not-available" | "error";
@@ -102,5 +120,33 @@ interface Window {
       cancelled: boolean;
       sourcePath?: string;
     } | null>;
+    getDataBackupSnapshot?: () => Promise<{
+      appDataDir: string;
+      databasePath: string;
+      databaseExists: boolean;
+      databaseBytes: number;
+      novelCount: number;
+      outlineCount: number;
+      imageFileCount: number;
+      imageBytes: number;
+      dataStorageFileCount: number;
+      backupDirectory: string;
+    }>;
+    exportDataBackup?: () => Promise<{
+      cancelled: boolean;
+      filePath?: string;
+      archiveBytes?: number;
+      exportedAt?: string;
+      novelCount?: number;
+      outlineCount?: number;
+      imageFileCount?: number;
+      dataStorageFileCount?: number;
+    }>;
+    importDataBackup?: () => Promise<{
+      scheduled: boolean;
+      cancelled: boolean;
+      sourcePath?: string;
+    }>;
+    openDataBackupDirectory?: () => Promise<unknown>;
   };
 }

@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import type { ApiHttpError } from "@/api/client";
+import type { WriteGuardSummary } from "@ai-novel/shared/types/writeGuard";
+import { WriteGuardSummaryNotice } from "@/components/common/WriteGuardSummaryNotice";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, Brain, ChevronDown, ChevronRight, Clock, Sparkles, Square, Trash2, X } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronRight, Clock, Sparkles, Trash2, X } from "lucide-react";
 import type {
   BookEditProseReviewItem,
   BookEditSuggestedAction,
+  BookEditTurn,
   BookEditWrittenChapterImpact,
 } from "@ai-novel/shared/types/director/bookEditAgent";
 import {
@@ -24,12 +28,110 @@ import { useAgentReplyPreview } from "@/components/agentConversation/useAgentRep
 import { Button } from "@/components/ui/button";
 import { i18n as uiI18n, useTranslation as useUiTranslation } from "@/i18n";
 import { queryKeys } from "@/api/queryKeys";
+import { BookEditComposer } from "./BookEditComposer";
 import { BookEditPlanCard } from "./BookEditPlanCard";
+import {
+  DEFAULT_BOOK_EDIT_DRAWER_FALLBACK_WIDTH,
+  clampBookEditDrawerWidth,
+  readSavedBookEditDrawerWidth,
+  saveBookEditDrawerWidth,
+} from "../batchSummary/drawerLayout";
 
-const DRAWER_WIDTH_STORAGE_KEY = "director-book-edit-drawer-width";
 const REASONING_STORAGE_KEY = "director-book-edit-reasoning-enabled";
-const DEFAULT_DRAWER_WIDTH = 640;
-const MIN_DRAWER_WIDTH = 420;
+const DEFAULT_VISIBLE_TURNS = 10;
+const LOAD_MORE_TURNS_STEP = 15;
+
+interface BookEditTurnItemProps {
+  turn: BookEditTurn;
+  isLatestTurn: boolean;
+  livePreview: ReturnType<typeof useAgentReplyPreview> | null;
+  editBlockedReason: string | null;
+  replanPlanId?: string;
+  restrictToReplan?: boolean;
+  applying: boolean;
+  preparingProseReview: boolean;
+  runningSuggestedAction: boolean;
+  onApply: (
+    turnId: string,
+    operationIds: string[],
+    mode: "immediate" | "queue_if_busy",
+    allowMissingDependencies?: boolean,
+  ) => void;
+  onInspectChapter?: (chapterId: string) => void;
+  onStartProseReview?: (impacts: BookEditWrittenChapterImpact[]) => void;
+  onRunSuggestedAction?: (action: BookEditSuggestedAction) => void;
+  canUseSuggestedAction?: (action: BookEditSuggestedAction) => boolean;
+}
+
+const BookEditTurnItem = memo(function BookEditTurnItem({
+  turn,
+  isLatestTurn,
+  livePreview,
+  editBlockedReason,
+  replanPlanId,
+  restrictToReplan,
+  applying,
+  preparingProseReview,
+  runningSuggestedAction,
+  onApply,
+  onInspectChapter,
+  onStartProseReview,
+  onRunSuggestedAction,
+  canUseSuggestedAction,
+}: BookEditTurnItemProps) {
+  return (
+    <div className="space-y-3 [content-visibility:auto] [contain-intrinsic-size:auto_180px]">
+      <div className="flex justify-end">
+        <div className="max-w-[84%] rounded-2xl rounded-tr-sm bg-primary/10 px-4 py-2.5 text-[13.5px] leading-6 text-foreground">
+          <p className="whitespace-pre-wrap">{turn.requestText}</p>
+        </div>
+      </div>
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <Sparkles className="size-3 text-primary" aria-hidden="true" />
+          <span>{uiI18n.t("bookEditAgentTitle", { ns: "directorNext" })}</span>
+        </div>
+        {turn.status === "running" ? (
+          <div className="space-y-2">
+            <AgentThinking steps={livePreview?.thinking} running />
+            {livePreview?.text ? (
+              <div className="text-[13.5px] leading-6 text-foreground [&_.markdown-body]:text-[13.5px] [&_.markdown-body]:leading-6">
+                <MarkdownViewer content={livePreview.text} />
+                <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary/60 align-middle" aria-hidden="true" />
+              </div>
+            ) : (
+              <p role="status" className="animate-pulse text-xs text-muted-foreground">
+                {livePreview?.stage || uiI18n.t("bookEditThinking", { ns: "directorNext" })}
+              </p>
+            )}
+          </div>
+        ) : turn.replyText ? (
+          <div className="text-[13.5px] leading-6 text-foreground [&_.markdown-body]:text-[13.5px] [&_.markdown-body]:leading-6">
+            <MarkdownViewer content={turn.replyText} />
+          </div>
+        ) : null}
+        {turn.status === "completed" && turn.plan ? (
+          <BookEditPlanCard
+            turnId={turn.id}
+            plan={turn.plan}
+            editBlockedReason={editBlockedReason}
+            replanPlanId={replanPlanId}
+            restrictToReplan={restrictToReplan}
+            defaultCollapsedWhenApplied={!isLatestTurn}
+            applying={applying}
+            preparingProseReview={preparingProseReview}
+            runningSuggestedAction={runningSuggestedAction}
+            onApply={onApply}
+            onInspectChapter={onInspectChapter}
+            onStartProseReview={onStartProseReview}
+            onRunSuggestedAction={onRunSuggestedAction}
+            canUseSuggestedAction={canUseSuggestedAction}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+});
 
 function readSavedReasoningEnabled(): boolean {
   if (typeof window === "undefined") return true;
@@ -39,24 +141,6 @@ function readSavedReasoningEnabled(): boolean {
     return true;
   } catch {
     return true;
-  }
-}
-
-function clampDrawerWidth(width: number): number {
-  const maxWidth = typeof window !== "undefined"
-    ? Math.max(MIN_DRAWER_WIDTH, Math.min(1240, window.innerWidth - 64))
-    : 1200;
-  return Math.round(Math.min(maxWidth, Math.max(MIN_DRAWER_WIDTH, width)));
-}
-
-function readSavedDrawerWidth(): number {
-  if (typeof window === "undefined") return DEFAULT_DRAWER_WIDTH;
-  try {
-    const raw = window.localStorage.getItem(DRAWER_WIDTH_STORAGE_KEY);
-    const parsed = raw ? Number(raw) : NaN;
-    return Number.isFinite(parsed) ? clampDrawerWidth(parsed) : DEFAULT_DRAWER_WIDTH;
-  } catch {
-    return DEFAULT_DRAWER_WIDTH;
   }
 }
 
@@ -70,37 +154,65 @@ export function BookEditAgentDrawer({
   focusContext,
   replanPlanId,
   restrictToReplan,
+  prefillRequest,
   open,
   onClose,
+  suppressEscapeClose = false,
   onInspectChapter,
   onStartProseReview,
   onRunSuggestedAction,
   canUseSuggestedAction,
+  onDrawerElementChange,
+  onLiveWidthChange,
+  onLiveResizingChange,
 }: {
   novelId: string;
   novelTitle?: string;
   focusContext?: { label: string; context: string } | null;
   replanPlanId?: string;
   restrictToReplan?: boolean;
+  prefillRequest?: { text: string; nonce: number } | null;
   open: boolean;
   onClose: () => void;
+  /** Suppress Escape closing when a modal overlay (e.g. fullscreen chapter editor) sits above this drawer. */
+  suppressEscapeClose?: boolean;
   onInspectChapter?: (chapterId: string) => void;
   onStartProseReview?: (items: BookEditProseReviewItem[]) => void;
   onRunSuggestedAction?: (action: BookEditSuggestedAction) => Promise<string | void>;
   canUseSuggestedAction?: (action: BookEditSuggestedAction) => boolean;
+  onDrawerElementChange?: (element: HTMLElement | null) => void;
+  /** Called synchronously inside rAF during drag without triggering parent React re-renders. */
+  onLiveWidthChange?: (nextWidth: number) => number | void;
+  onLiveResizingChange?: (resizing: boolean) => void;
 }) {
   useUiTranslation("directorNext");
   const queryClient = useQueryClient();
-  const [draft, setDraft] = useState("");
+  const [starterPrefill, setStarterPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const effectivePrefill = starterPrefill && (!prefillRequest || starterPrefill.nonce >= prefillRequest.nonce)
+    ? starterPrefill
+    : prefillRequest ?? null;
+  const [consumedNonce, setConsumedNonce] = useState<number | null>(null);
+  const prefillNonce = effectivePrefill?.nonce;
+  useEffect(() => {
+    if (open && prefillNonce !== undefined) setConsumedNonce(prefillNonce);
+  }, [open, prefillNonce]);
   const [directivesOpen, setDirectivesOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [feedbackBanner, setFeedbackBanner] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
-  const [drawerWidth, setDrawerWidth] = useState<number>(readSavedDrawerWidth);
+  const [applyGuardSummary, setApplyGuardSummary] = useState<WriteGuardSummary | null>(null);
+  const asideRef = useRef<HTMLElement | null>(null);
   const [reasoningEnabled, setReasoningEnabled] = useState<boolean>(readSavedReasoningEnabled);
   const [dismissedFocusContext, setDismissedFocusContext] = useState<string | null>(null);
-  const [resizing, setResizing] = useState(false);
   const activeFocus = focusContext && focusContext.context !== dismissedFocusContext ? focusContext : null;
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [visibleTurnCount, setVisibleTurnCount] = useState(DEFAULT_VISIBLE_TURNS);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const prevOpenRef = useRef(false);
+
+  useEffect(() => {
+    setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
+  }, [novelId]);
 
   const queryKey = ["director-book-edit-agent", novelId] as const;
   const stateQuery = useQuery({
@@ -128,20 +240,70 @@ export function BookEditAgentDrawer({
   const preview = useAgentReplyPreview(streamUrl, runningTurn?.id, stateQuery.refetch);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || suppressEscapeClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, suppressEscapeClose]);
 
   const followBottomRef = useRef(true);
 
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    const feed = feedRef.current;
+    if (!feed) return;
+    followBottomRef.current = true;
+    setShowScrollToBottom(false);
+    const anchor = bottomAnchorRef.current;
+    if (behavior === "smooth") {
+      if (typeof anchor?.scrollIntoView === "function") {
+        anchor.scrollIntoView({ behavior: "smooth", block: "end" });
+      } else {
+        feed.scrollTop = feed.scrollHeight;
+      }
+      return;
+    }
+    if (typeof anchor?.scrollIntoView === "function") {
+      anchor.scrollIntoView({ block: "end" });
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }, []);
+
+  // Reset follow-bottom and visible window whenever the drawer is re-opened.
   useEffect(() => {
-    if (!open || !feedRef.current || !followBottomRef.current) return;
-    feedRef.current.scrollTop = feedRef.current.scrollHeight;
-  }, [open, turns.length, preview?.text, preview?.stage]);
+    if (open && !prevOpenRef.current) {
+      followBottomRef.current = true;
+      setShowScrollToBottom(false);
+      setVisibleTurnCount(DEFAULT_VISIBLE_TURNS);
+    }
+    prevOpenRef.current = open;
+  }, [open]);
+
+  const lastTurnId = turns.length > 0 ? turns[turns.length - 1].id : null;
+  const lastTurnStatus = turns.length > 0 ? turns[turns.length - 1].status : null;
+
+  useEffect(() => {
+    if (!open || !followBottomRef.current) return;
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      scrollToBottom("auto");
+      return;
+    }
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      scrollToBottom("auto");
+      // Second frame catches late height expansion when content-visibility: auto settles.
+      raf2 = window.requestAnimationFrame(() => {
+        if (followBottomRef.current) {
+          scrollToBottom("auto");
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+    };
+  }, [open, stateQuery.isFetched, turns.length, lastTurnId, lastTurnStatus, preview?.text, preview?.stage, scrollToBottom]);
 
   const sendMutation = useMutation({
     mutationFn: async (requestText: string) => {
@@ -157,7 +319,7 @@ export function BookEditAgentDrawer({
       return response.data;
     },
     onSuccess: () => {
-      setDraft("");
+      followBottomRef.current = true;
       setFeedbackBanner(null);
     },
     onError: error => {
@@ -182,18 +344,26 @@ export function BookEditAgentDrawer({
       turnId,
       operationIds,
       mode,
+      allowMissingDependencies,
     }: {
       turnId: string;
       operationIds: string[];
       mode: "immediate" | "queue_if_busy";
+      allowMissingDependencies?: boolean;
     }) => {
-      const response = await applyBookEditPlan(novelId, { turnId, operationIds, mode });
+      const response = await applyBookEditPlan(novelId, {
+        turnId,
+        operationIds,
+        mode,
+        ...(allowMissingDependencies ? { allowMissingDependencies: true } : {}),
+      });
       if (!response.success || !response.data) {
         throw new Error(response.error || uiI18n.t("bookEditApplyFailed", { ns: "directorNext" }));
       }
       return response.data;
     },
     onSuccess: data => {
+      setApplyGuardSummary(data.writeGuardSummary ?? null);
       if (data.queuedIds.length > 0 && data.appliedIds.length === 0) {
         setFeedbackBanner({
           kind: "ok",
@@ -227,6 +397,10 @@ export function BookEditAgentDrawer({
       ]);
     },
     onError: error => {
+      const httpDetails = (error as ApiHttpError | undefined)?.details as
+        | { writeGuardSummary?: WriteGuardSummary; details?: { writeGuardSummary?: WriteGuardSummary } }
+        | undefined;
+      setApplyGuardSummary(httpDetails?.writeGuardSummary ?? httpDetails?.details?.writeGuardSummary ?? null);
       setFeedbackBanner({
         kind: "error",
         text: error instanceof Error ? error.message : uiI18n.t("bookEditApplyFailed", { ns: "directorNext" }),
@@ -316,37 +490,86 @@ export function BookEditAgentDrawer({
   });
 
   useEffect(() => {
-    if (!open) return;
-    const onResize = () => setDrawerWidth(prev => clampDrawerWidth(prev));
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [open]);
+    if (!open) {
+      onDrawerElementChange?.(null);
+      return;
+    }
+    onDrawerElementChange?.(asideRef.current);
+    return () => onDrawerElementChange?.(null);
+  }, [open, onDrawerElementChange]);
+
+  useEffect(() => {
+    if (!open || onLiveWidthChange) return;
+    const applyStandalone = () => {
+      if (!asideRef.current) return;
+      const next = readSavedBookEditDrawerWidth();
+      asideRef.current.style.width = `min(100vw, ${next}px)`;
+    };
+    applyStandalone();
+    window.addEventListener("resize", applyStandalone);
+    return () => window.removeEventListener("resize", applyStandalone);
+  }, [open, onLiveWidthChange]);
+
+  function commitWidth(nextWidth: number): number {
+    if (onLiveWidthChange) {
+      const applied = onLiveWidthChange(nextWidth);
+      return typeof applied === "number" ? applied : nextWidth;
+    }
+    if (asideRef.current) {
+      asideRef.current.style.width = `min(100vw, ${nextWidth}px)`;
+    }
+    return nextWidth;
+  }
 
   function startResize(event: React.PointerEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
+    const handle = event.currentTarget;
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Fallback safely when pointer capture is unavailable.
+    }
     const startX = event.clientX;
-    const startWidth = drawerWidth;
-    setResizing(true);
+    const startWidth = Math.round(
+      asideRef.current?.getBoundingClientRect().width ?? readSavedBookEditDrawerWidth(),
+    );
+    onLiveResizingChange?.(true);
     const prevUserSelect = document.body.style.userSelect;
     const prevCursor = document.body.style.cursor;
+    const prevFeedPointerEvents = feedRef.current?.style.pointerEvents ?? "";
     document.body.style.userSelect = "none";
     document.body.style.cursor = "col-resize";
+    if (feedRef.current) {
+      feedRef.current.style.pointerEvents = "none";
+    }
 
     let latestWidth = startWidth;
+    let rafId: number | null = null;
     const onMove = (moveEvent: PointerEvent) => {
-      latestWidth = clampDrawerWidth(startWidth + (startX - moveEvent.clientX));
-      setDrawerWidth(latestWidth);
+      latestWidth = clampBookEditDrawerWidth(
+        startWidth + (startX - moveEvent.clientX),
+        window.innerWidth,
+      );
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        commitWidth(latestWidth);
+      });
     };
     const onUp = () => {
-      setResizing(false);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const appliedWidth = commitWidth(latestWidth);
+      onLiveResizingChange?.(false);
       document.body.style.userSelect = prevUserSelect;
       document.body.style.cursor = prevCursor;
-      try {
-        window.localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(latestWidth));
-      } catch {
-        // Ignore storage errors in private mode.
+      if (feedRef.current) {
+        feedRef.current.style.pointerEvents = prevFeedPointerEvents;
       }
+      saveBookEditDrawerWidth(appliedWidth);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -358,14 +581,81 @@ export function BookEditAgentDrawer({
   }
 
   function resetDrawerWidth() {
-    const next = clampDrawerWidth(DEFAULT_DRAWER_WIDTH);
-    setDrawerWidth(next);
-    try {
-      window.localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(next));
-    } catch {
-      // Ignore storage errors in private mode.
-    }
+    const next = clampBookEditDrawerWidth(
+      DEFAULT_BOOK_EDIT_DRAWER_FALLBACK_WIDTH,
+      window.innerWidth,
+    );
+    commitWidth(next);
+    saveBookEditDrawerWidth(next);
   }
+
+  const handleToggleReasoning = useCallback(() => {
+    setReasoningEnabled(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(REASONING_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors in private mode.
+      }
+      return next;
+    });
+  }, []);
+
+  const handleComposerSend = useCallback(async (requestText: string): Promise<boolean> => {
+    try {
+      await sendMutation.mutateAsync(requestText);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [sendMutation]);
+
+  const handleComposerStop = useCallback((turnId: string) => {
+    stopMutation.mutate(turnId);
+  }, [stopMutation]);
+
+  const handleClearFocus = useCallback((context: string) => {
+    setDismissedFocusContext(context);
+  }, []);
+
+  const handleApplyPlan = useCallback((
+    targetTurnId: string,
+    operationIds: string[],
+    mode: "immediate" | "queue_if_busy",
+    allowMissingDependencies?: boolean,
+  ) => {
+    applyMutation.mutate({ turnId: targetTurnId, operationIds, mode, allowMissingDependencies });
+  }, [applyMutation]);
+
+  const handleInspectChapter = useCallback((chapterId: string) => {
+    if (!onInspectChapter) return;
+    onClose();
+    onInspectChapter(chapterId);
+  }, [onClose, onInspectChapter]);
+
+  const handleStartProseReview = useCallback((impacts: BookEditWrittenChapterImpact[]) => {
+    proseReviewMutation.mutate(impacts);
+  }, [proseReviewMutation]);
+
+  const handleRunSuggestedAction = useCallback((action: BookEditSuggestedAction) => {
+    suggestedActionMutation.mutate(action);
+  }, [suggestedActionMutation]);
+
+  const handleLoadEarlierTurns = useCallback(() => {
+    const feed = feedRef.current;
+    const prevScrollHeight = feed?.scrollHeight ?? 0;
+    const prevScrollTop = feed?.scrollTop ?? 0;
+    followBottomRef.current = false;
+    setVisibleTurnCount(prev => prev + LOAD_MORE_TURNS_STEP);
+    if (feed && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        const delta = feed.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          feed.scrollTop = prevScrollTop + delta;
+        }
+      });
+    }
+  }, []);
 
   if (!open || typeof document === "undefined") return null;
 
@@ -377,34 +667,18 @@ export function BookEditAgentDrawer({
     uiI18n.t("bookEditStarterDirective", { ns: "directorNext" }),
   ];
 
-  function toggleReasoning() {
-    setReasoningEnabled(prev => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(REASONING_STORAGE_KEY, String(next));
-      } catch {
-        // Ignore storage errors in private mode.
-      }
-      return next;
-    });
-  }
-
-  function handleSubmit() {
-    const trimmed = draft.trim();
-    if (!trimmed || busy) return;
-    sendMutation.mutate(trimmed);
-  }
+  const hiddenTurnCount = Math.max(0, turns.length - visibleTurnCount);
+  const visibleTurns = hiddenTurnCount > 0 ? turns.slice(-visibleTurnCount) : turns;
+  const initialWidth = readSavedBookEditDrawerWidth();
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex justify-end bg-transparent" role="presentation" onClick={onClose}>
-      <aside
-        role="dialog"
-        aria-modal="true"
-        aria-label={uiI18n.t("bookEditAgentTitle", { ns: "directorNext" })}
-        style={{ width: `min(100vw, ${drawerWidth}px)` }}
-        className="relative flex h-full max-w-full flex-col border-l border-border/70 bg-background shadow-2xl"
-        onClick={event => event.stopPropagation()}
-      >
+    <aside
+      ref={asideRef}
+      role="complementary"
+      aria-label={uiI18n.t("bookEditAgentTitle", { ns: "directorNext" })}
+      style={{ width: `min(100vw, ${initialWidth}px)` }}
+      className="fixed top-0 bottom-0 right-0 z-[45] flex max-w-full flex-col border-t border-l border-border/70 bg-background shadow-lg [contain:strict]"
+    >
         {/* Left-edge drag handle to resize drawer width */}
         <div
           role="separator"
@@ -413,15 +687,11 @@ export function BookEditAgentDrawer({
           title={uiI18n.t("bookEditResizeHandleTitle", { ns: "directorNext" })}
           onPointerDown={startResize}
           onDoubleClick={resetDrawerWidth}
-          className={`group absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize touch-none ${
-            resizing ? "bg-primary/25" : "hover:bg-primary/20"
-          }`}
+          className="group absolute inset-y-0 left-0 z-20 w-2 -translate-x-1/2 cursor-col-resize touch-none hover:bg-primary/20 active:bg-primary/25"
         >
           <span
             aria-hidden="true"
-            className={`absolute left-1/2 top-1/2 h-10 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors ${
-              resizing ? "bg-primary/70" : "bg-transparent group-hover:bg-primary/50"
-            }`}
+            className="absolute left-1/2 top-1/2 h-10 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent transition-colors group-hover:bg-primary/50 group-active:bg-primary/70"
           />
         </div>
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border/60 px-5 py-3.5">
@@ -583,192 +853,135 @@ export function BookEditAgentDrawer({
           </div>
         ) : null}
 
+        {applyGuardSummary && applyGuardSummary.items.length > 0 ? (
+          <div className="shrink-0 px-5 py-2">
+            <WriteGuardSummaryNotice
+              summary={applyGuardSummary}
+              onDismiss={() => setApplyGuardSummary(null)}
+            />
+          </div>
+        ) : null}
+
         {/* Conversation timeline */}
-        <div
-          ref={feedRef}
-          onScroll={event => {
-            const el = event.currentTarget;
-            followBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-          }}
-          className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5"
-        >
-          {stateQuery.isLoading ? (
-            <p className="text-sm text-muted-foreground">{uiI18n.t("bookEditLoading", { ns: "directorNext" })}</p>
-          ) : stateQuery.isError ? (
-            <div className="space-y-2 text-sm text-destructive">
-              <p>{stateQuery.error instanceof Error ? stateQuery.error.message : uiI18n.t("bookEditLoadFailed", { ns: "directorNext" })}</p>
-              <Button type="button" size="sm" variant="outline" onClick={() => void stateQuery.refetch()}>
-                {uiI18n.t("bookEditRetry", { ns: "directorNext" })}
-              </Button>
-            </div>
-          ) : turns.length === 0 ? (
-            <div className="space-y-4 py-6">
-              <div className="space-y-1.5">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {uiI18n.t("bookEditWelcomeTitle", { ns: "directorNext" })}
-                </h3>
-                <p className="text-xs leading-5 text-muted-foreground">
-                  {uiI18n.t("bookEditWelcomeBody", { ns: "directorNext" })}
-                </p>
+        <div className="relative min-h-0 flex-1">
+          <div
+            ref={feedRef}
+            onScroll={event => {
+              const el = event.currentTarget;
+              const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+              followBottomRef.current = distanceFromBottom < 64;
+              setShowScrollToBottom(prev => {
+                const next = distanceFromBottom > 180;
+                return prev === next ? prev : next;
+              });
+            }}
+            className="h-full space-y-6 overflow-y-auto px-5 py-5"
+          >
+            {stateQuery.isLoading ? (
+              <p className="text-sm text-muted-foreground">{uiI18n.t("bookEditLoading", { ns: "directorNext" })}</p>
+            ) : stateQuery.isError ? (
+              <div className="space-y-2 text-sm text-destructive">
+                <p>{stateQuery.error instanceof Error ? stateQuery.error.message : uiI18n.t("bookEditLoadFailed", { ns: "directorNext" })}</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => void stateQuery.refetch()}>
+                  {uiI18n.t("bookEditRetry", { ns: "directorNext" })}
+                </Button>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {starters.map(text => (
-                  <button
-                    key={text}
-                    type="button"
-                    onClick={() => setDraft(text)}
-                    className="rounded-md bg-muted/60 px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-muted"
-                  >
-                    {text}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            turns.map(turn => {
-              const live = turn.status === "running" && preview?.turnId === turn.id ? preview : null;
-              return (
-              <div key={turn.id} className="space-y-3">
-                <div className="flex justify-end">
-                  <div className="max-w-[84%] rounded-2xl rounded-tr-sm bg-primary/10 px-4 py-2.5 text-[13.5px] leading-6 text-foreground">
-                    <p className="whitespace-pre-wrap">{turn.requestText}</p>
-                  </div>
-                </div>
+            ) : turns.length === 0 ? (
+              <div className="space-y-4 py-6">
                 <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                    <Sparkles className="size-3 text-primary" aria-hidden="true" />
-                    <span>{uiI18n.t("bookEditAgentTitle", { ns: "directorNext" })}</span>
+                  <h3 className="text-sm font-semibold text-foreground">
+                    {uiI18n.t("bookEditWelcomeTitle", { ns: "directorNext" })}
+                  </h3>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    {uiI18n.t("bookEditWelcomeBody", { ns: "directorNext" })}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {starters.map(text => (
+                    <button
+                      key={text}
+                      type="button"
+                      onClick={() => setStarterPrefill({ text, nonce: Date.now() })}
+                      className="rounded-md bg-muted/60 px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-muted"
+                    >
+                      {text}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <>
+                {hiddenTurnCount > 0 ? (
+                  <div className="flex justify-center">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 rounded-full px-3 text-xs text-muted-foreground"
+                      onClick={handleLoadEarlierTurns}
+                    >
+                      {uiI18n.t("bookEditLoadEarlierTurns", { ns: "directorNext", count: hiddenTurnCount })}
+                    </Button>
                   </div>
-                  {turn.status === "running" ? (
-                    <div className="space-y-2">
-                      <AgentThinking steps={live?.thinking} running />
-                      {live?.text ? (
-                        <div className="text-[13.5px] leading-6 text-foreground [&_.markdown-body]:text-[13.5px] [&_.markdown-body]:leading-6">
-                          <MarkdownViewer content={live.text} />
-                          <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary/60 align-middle" aria-hidden="true" />
-                        </div>
-                      ) : (
-                        <p role="status" className="animate-pulse text-xs text-muted-foreground">
-                          {live?.stage || uiI18n.t("bookEditThinking", { ns: "directorNext" })}
-                        </p>
-                      )}
-                    </div>
-                  ) : turn.replyText ? (
-                    <div className="text-[13.5px] leading-6 text-foreground [&_.markdown-body]:text-[13.5px] [&_.markdown-body]:leading-6">
-                      <MarkdownViewer content={turn.replyText} />
-                    </div>
-                  ) : null}
-                  {turn.status === "completed" && turn.plan ? (
-                    <BookEditPlanCard
-                      turnId={turn.id}
-                      plan={turn.plan}
+                ) : null}
+                {visibleTurns.map((turn, idx) => {
+                  const isLatestTurn = idx === visibleTurns.length - 1;
+                  const live = turn.status === "running" && preview?.turnId === turn.id ? preview : null;
+                  return (
+                    <BookEditTurnItem
+                      key={turn.id}
+                      turn={turn}
+                      isLatestTurn={isLatestTurn}
+                      livePreview={live}
                       editBlockedReason={state?.editBlockedReason ?? null}
                       replanPlanId={replanPlanId}
                       restrictToReplan={restrictToReplan}
                       applying={applyMutation.isPending}
                       preparingProseReview={proseReviewMutation.isPending}
                       runningSuggestedAction={suggestedActionMutation.isPending}
-                      onApply={(targetTurnId, operationIds, mode) =>
-                        applyMutation.mutate({ turnId: targetTurnId, operationIds, mode })
-                      }
-                      onInspectChapter={onInspectChapter ? (chapterId) => { onClose(); onInspectChapter(chapterId); } : undefined}
-                      onStartProseReview={onStartProseReview ? (impacts) => proseReviewMutation.mutate(impacts) : undefined}
-                      onRunSuggestedAction={onRunSuggestedAction ? (action) => suggestedActionMutation.mutate(action) : undefined}
+                      onApply={handleApplyPlan}
+                      onInspectChapter={onInspectChapter ? handleInspectChapter : undefined}
+                      onStartProseReview={onStartProseReview ? handleStartProseReview : undefined}
+                      onRunSuggestedAction={onRunSuggestedAction ? handleRunSuggestedAction : undefined}
                       canUseSuggestedAction={canUseSuggestedAction}
                     />
-                  ) : null}
-                </div>
-              </div>
-              );
-            })
-          )}
+                  );
+                })}
+                <div ref={bottomAnchorRef} aria-hidden="true" className="h-px shrink-0" />
+              </>
+            )}
+          </div>
+
+          {showScrollToBottom ? (
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => scrollToBottom("smooth")}
+                className="pointer-events-auto h-7 rounded-full border border-border/70 bg-background/95 px-3 text-xs shadow-sm backdrop-blur-xs hover:bg-muted"
+              >
+                <ArrowDown className="mr-1 size-3.5" aria-hidden="true" />
+                {uiI18n.t("bookEditScrollToBottom", { ns: "directorNext" })}
+              </Button>
+            </div>
+          ) : null}
         </div>
 
         {/* Composer */}
-        <footer className="shrink-0 border-t border-border/60 px-5 py-3">
-          {state?.editBlockedReason ? (
-            <p className="mb-2 text-[11px] text-muted-foreground">
-              {state.editBlockedReason} {uiI18n.t("bookEditRunningNote", { ns: "directorNext" })}
-            </p>
-          ) : null}
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={reasoningEnabled}
-                title={uiI18n.t("bookEditThinkingToggleHint", { ns: "directorNext" })}
-                onClick={toggleReasoning}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                  reasoningEnabled
-                    ? "border-primary/40 bg-primary/10 text-primary"
-                    : "border-transparent bg-muted/60 text-muted-foreground hover:bg-muted"
-                }`}
-              >
-                <Brain className="size-3 shrink-0" aria-hidden="true" />
-                <span>{uiI18n.t("bookEditThinkingToggle", { ns: "directorNext" })}</span>
-                <span
-                  className={`size-1.5 rounded-full ${reasoningEnabled ? "bg-primary" : "bg-muted-foreground/40"}`}
-                  aria-hidden="true"
-                />
-              </button>
-              {activeFocus ? (
-                <span className="inline-flex max-w-[260px] items-center gap-1 rounded-full bg-muted/60 px-2.5 py-1 text-[11px] text-muted-foreground">
-                  <span className="truncate">
-                    {uiI18n.t("bookEditFocusLabel", { ns: "directorNext", label: activeFocus.label })}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={uiI18n.t("bookEditClearFocus", { ns: "directorNext" })}
-                    onClick={() => setDismissedFocusContext(activeFocus.context)}
-                    className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <X className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              ) : null}
-            </div>
-          </div>
-          <div className="flex items-end gap-2">
-            <textarea
-              rows={4}
-              value={draft}
-              disabled={busy}
-              onChange={event => setDraft(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  handleSubmit();
-                }
-              }}
-              placeholder={uiI18n.t("bookEditPlaceholder", { ns: "directorNext" })}
-              className="min-h-[96px] max-h-56 flex-1 resize-y rounded-lg border border-input bg-background px-3 py-2.5 text-sm leading-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            {runningTurn ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                aria-label={uiI18n.t("bookEditStop", { ns: "directorNext" })}
-                onClick={() => stopMutation.mutate(runningTurn.id)}
-              >
-                <Square className="size-4" aria-hidden="true" />
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="icon"
-                disabled={!draft.trim() || busy}
-                aria-label={uiI18n.t("bookEditSend", { ns: "directorNext" })}
-                onClick={handleSubmit}
-              >
-                <ArrowUp className="size-4" aria-hidden="true" />
-              </Button>
-            )}
-          </div>
-        </footer>
-      </aside>
-    </div>,
+        <BookEditComposer
+          prefill={prefillNonce === consumedNonce ? null : effectivePrefill}
+          busy={busy}
+          runningTurnId={runningTurn?.id}
+          editBlockedReason={state?.editBlockedReason ?? null}
+          reasoningEnabled={reasoningEnabled}
+          activeFocus={activeFocus}
+          onToggleReasoning={handleToggleReasoning}
+          onClearFocus={handleClearFocus}
+          onSend={handleComposerSend}
+          onStop={handleComposerStop}
+        />
+      </aside>,
     document.body,
   );
 }

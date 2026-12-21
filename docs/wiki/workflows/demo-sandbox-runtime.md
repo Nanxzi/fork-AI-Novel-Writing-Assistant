@@ -31,10 +31,19 @@ Demo 模板不只包含空表结构，还写入系统写法模板、反 AI 规�
 
 - **双通道分离**：Demo 模型网关支持 `hosted`（部署者可选配置的免费体验模型池）与 `byok`（访客自备 API Key）两种显式模式，访客在模型设置中主动选择。未配置 `DEMO_HOSTED_PROVIDERS_JSON` 时仅展示自备 Key 通道，两种通道之间不会隐式互相回退。
 - **多源调度与冷却**：`demo/src/models/hostedPool.cjs` 解析公开 HTTPS 模型池配置并按 `priority` 排序。单次请求按优先级路由；上游返回 `429`、`401/403` 或连续 `5xx` 时自动进入冷却窗口并在响应头发出前无缝切换至下一可用源。所有面向浏览器和管理页的摘要接口均剔除 `apiKey`，实际流式转发仍通过 `responseGuard` 拦截意外回显的密钥。
-- **账本与额度边界**：`demo/src/models/ledger.cjs` 使用独立的 `HostedTrialReservation` 表记录内置体验用量，与自备通道的 `ModelReservation` 完全隔离，确保内置体验耗尽后不影响访客切换自备 API Key。内置体验按北京时间（UTC+8）自然日统计四层限额：单访客日限额、同网络哈希（复用 `creationIpHash`，不存明文 IP）日限额、每小时平滑释放上限（占模型池总日额的比例）及单源日限额；单次请求不额外截断 `max_tokens`，调用前按输入字节加 4096 Token 输出预留下限占额，并在响应完成后按上游实际 `total_tokens` 结算（缺失 usage 时保留该预留下限）。
+- **账本与额度边界**：`demo/src/models/ledger.cjs` 使用独立的 `HostedTrialReservation` 表记录内置体验用量，与自备通道的 `ModelReservation` 完全隔离，确保内置体验耗尽后不影响访客切换自备 API Key。内置体验按北京时间（UTC+8）自然日统计四层限额：单访客日限额（默认 25 次 / 30 万 Token）、同网络哈希（复用 `creationIpHash`，不存明文 IP）日限额（默认 50 次 / 60 万 Token）、每小时平滑释放上限（占模型池总日额的比例）及单源日限额；单次请求不额外截断 `max_tokens`，调用前按请求字符数 × `0.65` 加 2048 Token 输出下限预留占额，并在响应完成后按上游实际用量（兼容 `total_tokens`、`input_tokens + output_tokens`、`prompt_tokens + completion_tokens`、含 `guard.tail()` 尾部帧及无空格 `data:` 行）结算；若 200 完整响应仍未返回 `usage`，则按偏保守的实际文本估算值（输入 `0.7` / 输出 `0.85`）回填 `settled`，不再永久占用预留估算值。当次数尚有剩余但 Token 不足时返回独立错误码 `DEMO_HOSTED_TOKEN_QUOTA_EXHAUSTED`，前端顶栏与模型设置弹窗同步以向下取整格式展示剩余次数与剩余 Token，避免次数未用完但 Token 不足时的提示矛盾。
 - **能力识别与思考参数透传**：子进程在 Demo 沙盒内固定经由本机 `127.0.0.1` 模型网关转发物理请求，但服务端 `resolveLLMClientOptions` 须使用公开上游元数据 `AI_NOVEL_DEMO_PROFILE_BASE_URL` 判定厂商能力与关思考策略（如 ModelScope 的 `enable_thinking: false`、DeepSeek 官方的 `thinking: { type: "disabled" }`），网关请求契约 `demo/src/models/contract.cjs` 同步放行 `enable_thinking`；`DEMO_HOSTED_PROVIDERS_JSON` 还支持按源配置可选 `defaultParams`（仅限 `enable_thinking` / `thinking` / `reasoning_effort`）兜底控制混合思考模型，并在跨主机故障切换至备用源时清理主源残留的思考参数后再应用备用源 `defaultParams`。体验空间内的失败恢复界面不展示修改服务端厂商/路由设置的按钮，改为提供从当前进度重试与打开体验模型设置入口。
 - **可选 Turnstile 验证**：仅当同时配置 `DEMO_TURNSTILE_SITE_KEY` 与 `DEMO_TURNSTILE_SECRET_KEY` 时生效。访客首次激活 `POST /api/demo/model/hosted` 前通过一次服务端 `siteverify` 校验并按 `visitorId` 缓存至会话结束；阅读示例书、导出正文与自备 API Key 均不触发验证，且前端在脚本加载超时时引导切换自备 Key 或桌面版。
 - **运行时运营控制**：`/demo-admin` 读取模型池当日请求/Token 用量与冷却状态，支持动态调整 `hostedTrialEnabled`、访客/网络日限额及小时比例，并提供 `POST /api/demo/admin/hosted/reset-cooldown` 手动解除冷却。
+
+## 公开体验合规加固（服务商白名单、内容过滤、每晚清盘与举报声明）
+
+为降低公开体验空间被滥用生成违规内容或用作通用代理的风险，Demo 网关默认启用四项合规边界：
+
+- **服务商白名单与禁用自定义地址**：访客自备 Key 通道仅允许连接白名单内的官方模型服务商（默认 `api.deepseek.com`、`api-inference.modelscope.cn`、`api.openai.com`、`openrouter.ai`、`api.siliconflow.cn`，可通过 `DEMO_ALLOWED_PROVIDER_HOSTS` 调整），前后端同时校验，体验页移除自定义接口入口；部署者配置的内置体验池 `DEMO_HOSTED_PROVIDERS_JSON` 继续受公网 HTTPS + DNS SSRF 校验，不受访客 BYOK 白名单限制。
+- **输入与输出内容过滤**：`demo/src/models/contentFilter.cjs` 在模型网关转发上游前校验请求文本，并在返回给客户端前校验非流式 JSON 与流式 SSE 增量文本。SSE 过滤器采用前缀匹配最小暂留窗口：正常文本零延迟直通，仅当尾部片段命中违禁词真前缀时暂留至下一分片确认，命中后直接返回 `422 / DEMO_CONTENT_BLOCKED`（流式中止），且不触发内置体验池故障切换。默认内置基础底线词库，并支持通过 `DEMO_SENSITIVE_WORDS`、`DEMO_SENSITIVE_WORDS_FILE` 扩展。
+- **每晚自动清盘与过期目录物理回收**：`SandboxManager` 默认按北京时间（UTC+8）每日凌晨 `04:00`（`DEMO_NIGHTLY_WIPE_ENABLED` / `DEMO_NIGHTLY_WIPE_HOUR_UTC8`）停止全部活跃子进程、清空内存模型登记、删除访客注册记录并物理清除 `sandboxes/` 目录，同时保留管理员容量与免费体验池运行策略；日常运行期间每 15 分钟（`DEMO_EXPIRED_PURGE_INTERVAL_MS`）自动物理清理已过期和孤立的沙盒目录；`/demo-admin` 提供 `POST /api/demo/admin/wipe` 立即清盘入口与下次清盘时间展示。
+- **违规声明与举报入口**：`/api/demo/status` 暴露合规声明状态（`nightlyWipeEnabled`、`nightlyWipeHourUtc8`、`allowedProviderHosts`、`reportUrl`、`contentFilterEnabled`），欢迎页、体验顶栏和模型设置弹窗统一展示禁止生成违规内容声明、每日定时清盘提示以及可配置举报链接（`DEMO_REPORT_URL`，默认指向项目 Issues，支持 `https://` 或 `mailto:`）。
 
 ## 访客自备模型密钥
 

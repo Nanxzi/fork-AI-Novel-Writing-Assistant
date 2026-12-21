@@ -1,10 +1,26 @@
+import { publicErrorMessage } from "../../../../middleware/errorHandler";
 import { initSSE } from "../../../../llm/streaming";
 import type { Router } from "express";
 import type { ApiResponse } from "@ai-novel/shared/types/api";
 import { z } from "zod";
+import { llmProviderSchema } from "../../../../llm/providerSchema";
 import { validate } from "../../../../middleware/validate";
 import type { NovelApplicationServices } from "../../../../services/novel/application/NovelApplicationContracts";
 import type { VolumePlanDocument } from "@ai-novel/shared/types/novel";
+import { NovelVolumeService } from "../../../../services/novel/volume/NovelVolumeService";
+
+const polishVolumeParamsSchema = z.object({
+  id: z.string().trim().min(1),
+  volumeId: z.string().trim().min(1),
+});
+
+export const polishChapterTitlesBodySchema = z.object({
+  provider: llmProviderSchema.optional(),
+  model: z.string().trim().min(1).optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  guidance: z.string().trim().max(1000).optional(),
+  chapterOrders: z.array(z.number().int().positive()).max(60).optional(),
+});
 
 interface RegisterNovelVolumeRoutesInput {
   router: Router;
@@ -56,6 +72,7 @@ function buildSlimVolumeGenerationResponse(
   source: VolumePlanDocument["source"];
   activeVersionId: VolumePlanDocument["activeVersionId"];
   warnings?: string[];
+  writeGuardSummary?: VolumePlanDocument["writeGuardSummary"];
   slimmed: true;
 } {
   return {
@@ -72,6 +89,7 @@ function buildSlimVolumeGenerationResponse(
     source: document.source,
     activeVersionId: document.activeVersionId,
     ...(document.warnings?.length ? {warnings: document.warnings} : {}),
+    ...(document.writeGuardSummary ? { writeGuardSummary: document.writeGuardSummary } : {}),
     slimmed: true,
   };
 }
@@ -166,25 +184,32 @@ export function registerNovelVolumeRoutes(input: RegisterNovelVolumeRoutesInput)
       const disposeHeartbeat = streaming ? initSSE(res) : undefined;
       try {
         const { id } = req.params as z.infer<typeof idParamsSchema>;
+        const useSlim = shouldUseSlimVolumeGenerationResponse(req.body);
+        const persistForSlim = useSlim && shouldPersistBeforeSlimVolumeResponse(req.body);
+        const syncForSlim = persistForSlim && shouldSyncSlimVolumeResponseToChapterExecution(req.body);
         const data = await novelService.generateVolumes(id, {
           ...req.body,
           ...((req.body.scope === "chapter_list" || req.body.scope === "volume")
             && (req.body.generationMode ?? "full_volume") === "full_volume"
             ? { persistIntermediateDocuments: true } : {}),
+          ...(persistForSlim ? { persistBeforeReturn: true } : {}),
+          ...(syncForSlim ? { syncToChapterExecution: true } : {}),
           ...(streaming ? { onPhaseStart: (event: unknown) => {
             res.write(`data: ${JSON.stringify({ type: "progress", event })}\n\n`);
           } } : {}),
         });
-        const persistedData = shouldUseSlimVolumeGenerationResponse(req.body)
-          && shouldPersistBeforeSlimVolumeResponse(req.body)
+        const alreadyPersisted = Boolean(
+          data && (data as unknown as Record<symbol, unknown>)[Symbol.for("ai-novel.volumeGenerateAlreadyPersisted")],
+        );
+        const persistedData = persistForSlim && !alreadyPersisted
           ? await novelService.updateVolumes(id, {
             ...data,
-            syncToChapterExecution: shouldSyncSlimVolumeResponseToChapterExecution(req.body),
+            syncToChapterExecution: syncForSlim,
           })
           : data;
-        const responseData = shouldUseSlimVolumeGenerationResponse(req.body)
+        const responseData = useSlim
           ? buildSlimVolumeGenerationResponse(persistedData)
-          : data;
+          : persistedData;
         const response = {
           success: true,
           data: responseData,
@@ -197,12 +222,46 @@ export function registerNovelVolumeRoutes(input: RegisterNovelVolumeRoutesInput)
         }
       } catch (error) {
         if (streaming) {
-          res.end(`data: ${JSON.stringify({ type: "error", error: error instanceof Error ? error.message : "章节列表生成失败。" })}\n\n`);
+          res.end(`data: ${JSON.stringify({ type: "error", ...publicErrorMessage(error, "章节列表生成失败。", "serviceErrors:chapterList") })}\n\n`);
         } else {
           next(error);
         }
       } finally {
         disposeHeartbeat?.();
+      }
+    },
+  );
+
+  router.post(
+    "/:id/volumes/:volumeId/polish-chapter-titles",
+    validate({ params: polishVolumeParamsSchema, body: polishChapterTitlesBodySchema }),
+    async (req, res, next) => {
+      try {
+        const { id, volumeId } = req.params as z.infer<typeof polishVolumeParamsSchema>;
+        const body = req.body as z.infer<typeof polishChapterTitlesBodySchema>;
+        const volumeService = new NovelVolumeService();
+        const data = await volumeService.polishChapterTitles(id, volumeId, {
+          provider: body.provider,
+          model: body.model,
+          temperature: body.temperature,
+          guidance: body.guidance,
+          chapterOrders: body.chapterOrders,
+        });
+        res.status(200).json({
+          success: true,
+          data,
+          message: data.polishedCount > 0
+            ? (data.skippedOrders.length > 0
+              ? `已润色 ${data.polishedCount} 个未写章节标题，另有 ${data.skippedOrders.length} 章因期间变动已自动跳过。`
+              : `已润色 ${data.polishedCount} 个未写章节标题。`)
+            : (data.skippedOrders.some((item) => item.reason === "version_switched")
+              ? "润色期间分卷版本已切换，已自动放弃旧版本润色结果。"
+              : (data.skippedOrders.length > 0
+                ? "润色期间目标章节已有新修改、摘要变动或已写正文，已自动保留最新内容。"
+                : "当前未写章节标题已较清晰，无需改动。")),
+        } satisfies ApiResponse<typeof data>);
+      } catch (error) {
+        next(error);
       }
     },
   );

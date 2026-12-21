@@ -4,11 +4,13 @@ import { useState } from "react";
 import type { ChapterEditorCandidate, ChapterEditorWorkspaceResponse } from "@ai-novel/shared/types/novel";
 import type { ChapterEditorDiffChange } from "@ai-novel/shared/types/chapterEditor/document";
 import type { NovelHumanStyleFeedbackSummary } from "@ai-novel/shared/types/styleEngine";
-import { BookMarked, PanelRightClose } from "lucide-react";
+import { BookMarked, Loader2, PanelRightClose } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BookFeedbackRulesDrawer } from "@/pages/directorNext/workspace/editing/BookFeedbackRulesDrawer";
 import type { ChapterEditorSessionState } from "./chapterEditorTypes";
 import { ChapterEditorActions, type ChapterEditorActionsProps } from "./assistant";
+import FocusedReviewPanel, { type FocusedReviewResult } from "./assistant/FocusedReviewPanel";
+import { CandidateLoadingState } from "./CandidateLoadingState";
 
 interface ChapterEditorDirectorPanelProps extends ChapterEditorActionsProps {
   workspace: ChapterEditorWorkspaceResponse | null;
@@ -25,6 +27,15 @@ interface ChapterEditorDirectorPanelProps extends ChapterEditorActionsProps {
   saveContrastOnAccept?: boolean;
   onSaveContrastOnAcceptChange?: (checked: boolean) => void;
   onRemoveFeedbackPair?: (aiPattern: string) => void;
+  focusedReviewInstruction: string;
+  onFocusedReviewInstructionChange: (value: string) => void;
+  onRunFocusedReview: () => void;
+  focusedReviewResult: FocusedReviewResult | null;
+  focusedReviewError?: string | null;
+  focusedReviewStale?: boolean;
+  isFocusedReviewing: boolean;
+  onUseFocusedReviewSuggestion: (issue: import("@ai-novel/shared/types/novel").ReviewIssue) => void;
+  onLocateFocusedReviewIssue: (index: number) => void;
   onSelectCandidate: (candidateId: string) => void;
   onToggleDiffChange: (changeId: string) => void;
   onSelectAllChanges: (selected: boolean) => void;
@@ -39,22 +50,27 @@ export default function ChapterEditorDirectorPanel(props: ChapterEditorDirectorP
   const { t } = useUiTranslation(["chapterEditor", "directorNext"]);
   const { session, activeCandidate, diffChanges, selectedDiffChangeIds, reviewError, hasSelectedChanges, isApplying,
     humanFeedbackSummary, removingFeedbackPattern = null, saveContrastOnAccept = false, onSaveContrastOnAcceptChange, onRemoveFeedbackPair,
-    onSelectCandidate, onToggleDiffChange, onSelectAllChanges, onChangeViewMode, onAccept, onReject, onRegenerate } = props;
+    onSelectCandidate, onToggleDiffChange, onSelectAllChanges, onChangeViewMode, onAccept, onReject, onRegenerate, isGenerating } = props;
   const [showBookFeedback, setShowBookFeedback] = useState(false);
   const isIdle = session.status === "idle";
   const selectedDiffCount = diffChanges.filter(change => selectedDiffChangeIds.has(change.id)).length;
   return (
-    <div className="flex min-h-0 flex-col overflow-hidden bg-background xl:h-full">
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/50 px-4 py-3">
-        <div className="text-sm font-medium">{uiI18n.t("aiRevisionAndContinuation", {ns: "chapterEditor"})}</div>
-        <div className="flex items-center gap-2">
+    <div className="flex min-h-0 flex-col overflow-hidden bg-muted/10 xl:h-full">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border/50 px-3.5">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <span>{uiI18n.t("aiRevisionAndContinuation", {ns: "chapterEditor"})}</span>
+          {session.status === "loading" ? (
+            <Loader2 className="size-3.5 text-primary motion-safe:animate-spin" aria-hidden="true" />
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5">
           {!isIdle ? <>
-            <Button size="sm" variant={session.viewMode === "block" ? "default" : "outline"} onClick={() => onChangeViewMode("block")}>{uiI18n.t("paragraphComparison", {ns: "chapterEditor"})}</Button>
-            <Button size="sm" variant={session.viewMode === "inline" ? "default" : "outline"} onClick={() => onChangeViewMode("inline")}>{uiI18n.t("detailMarkers", {ns: "chapterEditor"})}</Button>
+            <Button size="sm" variant={session.viewMode === "block" ? "secondary" : "ghost"} className="h-7 px-2 text-xs" disabled={session.status === "loading"} onClick={() => onChangeViewMode("block")}>{uiI18n.t("paragraphComparison", {ns: "chapterEditor"})}</Button>
+            <Button size="sm" variant={session.viewMode === "inline" ? "secondary" : "ghost"} className="h-7 px-2 text-xs" disabled={session.status === "loading"} onClick={() => onChangeViewMode("inline")}>{uiI18n.t("detailMarkers", {ns: "chapterEditor"})}</Button>
           </> : null}
           {props.onCollapse ? (
-            <Button size="icon" variant="ghost" className="h-8 w-8" title={uiI18n.t("collapseRightPanel", {ns: "chapterEditor"})} onClick={props.onCollapse}>
-              <PanelRightClose className="h-4 w-4" />
+            <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-foreground" title={uiI18n.t("collapseRightPanel", {ns: "chapterEditor"})} onClick={props.onCollapse}>
+              <PanelRightClose className="size-3.5" />
             </Button>
           ) : null}
         </div>
@@ -63,6 +79,18 @@ export default function ChapterEditorDirectorPanel(props: ChapterEditorDirectorP
         {isIdle ? <>
           {props.workspaceStatus === "loading" ? <p className="text-xs leading-5 text-muted-foreground">{uiI18n.t("analyzingChapterIssues", {ns: "chapterEditor"})}</p> : null}
           <ChapterEditorActions {...props} />
+          <FocusedReviewPanel
+            instruction={props.focusedReviewInstruction}
+            onInstructionChange={props.onFocusedReviewInstructionChange}
+            onRun={props.onRunFocusedReview}
+            isPending={props.isFocusedReviewing}
+            result={props.focusedReviewResult}
+            error={props.focusedReviewError}
+            stale={props.focusedReviewStale}
+            disabled={isGenerating || !isIdle}
+            onUseSuggestion={props.onUseFocusedReviewSuggestion}
+            onLocateIssue={props.onLocateFocusedReviewIssue}
+          />
           {humanFeedbackSummary && humanFeedbackSummary.contrastPairs.length > 0 ? (
             <div className="space-y-2 border-t border-border/50 pt-3">
               <Button
@@ -85,7 +113,7 @@ export default function ChapterEditorDirectorPanel(props: ChapterEditorDirectorP
           ) : null}
         </> : null}
         {session.status === "loading" ? (
-          <div className="rounded-2xl border border-dashed border-border/70 bg-muted/10 p-4 text-sm text-muted-foreground">{uiI18n.t("generatingCandidatesWithContext", {ns: "chapterEditor"})}</div>
+          <CandidateLoadingState description={uiI18n.t("generatingCandidatesWithContext", {ns: "chapterEditor"})} />
         ) : null}
 
         {session.status === "error" ? (

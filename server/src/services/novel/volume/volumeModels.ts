@@ -2,6 +2,7 @@ import type { VolumeChapterListProgress } from "@ai-novel/shared/types/volumePla
 import type { LLMProvider } from "@ai-novel/shared/types/llm";
 import type { ChapterTaskSheetQualityMode, ChapterTaskSheetQualityGateResult, AiChapterTaskSheetQualityAssessment } from "@ai-novel/shared/types/chapterTaskSheetQuality";
 import type { DirectorCompletionProfile } from "@ai-novel/shared/types/directorCompletion";
+import type { BookGoal } from "@ai-novel/shared/types/director/bookGoal";
 import type { CreativeCarryoverContract } from "@ai-novel/shared/types/creativeCarryoverContract";
 import type {
   VolumeChapterListGenerationMode,
@@ -17,6 +18,7 @@ import type {
   VolumeStrategyPlan,
   VolumePlanVersion,
   VolumePlanVersionSummary,
+  VolumeSyncDestructiveTargetConfirmation,
   WritingLanguage,
 } from "@ai-novel/shared/types/novel";
 import type { Prisma } from "@prisma/client";
@@ -59,6 +61,7 @@ export interface VolumeWorkspace {
 export interface VolumeGenerationNovel {
   confirmedCast?: import("@ai-novel/shared/types/director/castReview/discussion").ConfirmedCastMember[];
   creativeCarryoverContract?: CreativeCarryoverContract | null;
+  bookGoal?: BookGoal | null;
   writingLanguage?: WritingLanguage;
   title: string;
   description: string | null;
@@ -68,6 +71,7 @@ export interface VolumeGenerationNovel {
   first30ChapterPromise: string | null;
   commercialTagsJson: string | null;
   estimatedChapterCount: number | null;
+  defaultChapterLength?: number | null;
   completionProfile?: DirectorCompletionProfile;
   narrativePov: string | null;
   pacePreference: string | null;
@@ -124,7 +128,10 @@ export interface VolumeGenerateOptions {
   targetChapterId?: string;
   detailMode?: "purpose" | "boundary" | "task_sheet";
   estimatedChapterCount?: number;
+  defaultChapterLength?: number;
   userPreferredVolumeCount?: number;
+  /** Optional post-outline chapter title polish step (default false). */
+  polishChapterTitles?: boolean;
   respectExistingVolumeCount?: boolean;
   /** Used by rolling production to add future volume skeletons without touching completed volumes. */
   skeletonVolumeCount?: number;
@@ -136,6 +143,10 @@ export interface VolumeGenerateOptions {
   signal?: AbortSignal;
   /** false keeps both intermediate and final candidates in memory until the owning adapter saves them. */
   persistIntermediateDocuments?: boolean;
+  /** true persists the final guarded merge before returning (used by slim responses to avoid unguarded re-saves). */
+  persistBeforeReturn?: boolean;
+  /** true syncs the guarded merged volumes to chapter execution after persisting. */
+  syncToChapterExecution?: boolean;
   onPhaseStart?: (event: VolumeGenerationPhaseEvent) => void | Promise<void>;
   onIntermediateDocument?: (event: VolumeIntermediateDocumentEvent) => void | Promise<void>;
 }
@@ -159,6 +170,7 @@ export interface VolumeSyncInput {
   volumes: unknown;
   preserveContent?: boolean;
   applyDeletes?: boolean;
+  confirmedDestructiveTargets?: VolumeSyncDestructiveTargetConfirmation[];
   allowIncompleteExecutionContracts?: boolean;
   executionContractChapterRange?: {
     startOrder: number;

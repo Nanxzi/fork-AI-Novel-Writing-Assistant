@@ -5,6 +5,7 @@ import type {
   MacroConstraintContext,
 } from "@ai-novel/shared/types/chapterRuntime";
 import { resolveLengthBudgetContract } from "@ai-novel/shared/types/chapterLengthControl";
+import { formatSliceScopeLabel } from "../../../services/novel/storyWorldSlice/storyWorldSlicePersistence";
 import { buildPlannerStyleContractSummaryText } from "../../../services/styleEngine/styleContractText";
 
 export function compactText(value: string | null | undefined, fallback = ""): string {
@@ -207,11 +208,12 @@ export function summarizeOpenConflicts(contextPackage: GenerationContextPackage)
 export function summarizeWorldRules(contextPackage: GenerationContextPackage): string[] {
   const worldSlice = contextPackage.storyWorldSlice;
   if (worldSlice) {
+    const scopeBoundaryLabel = formatSliceScopeLabel(worldSlice.metadata?.sliceScope, "boundary");
     return takeUnique([
       worldSlice.coreWorldFrame,
       ...worldSlice.appliedRules.slice(0, 3).map((rule) => `${rule.name}: ${rule.summary}`),
       ...worldSlice.forbiddenCombinations.slice(0, 2),
-      worldSlice.storyScopeBoundary,
+      worldSlice.storyScopeBoundary ? `${scopeBoundaryLabel}：${worldSlice.storyScopeBoundary}` : "",
     ], 6);
   }
 
@@ -378,8 +380,11 @@ export function buildParticipantText(writeContext: ChapterWriteContext): string 
           ? `缺席风险：${guide.absenceRisk}（跨度 ${guide.absenceSpan}）`
           : "",
       ], 4);
+      const voiceQuotesText = guide?.verifiedVoiceQuotes?.length
+        ? `已核验声线原句：${guide.verifiedVoiceQuotes.map((q) => `“${compactText(q)}”`).join(" / ")}`
+        : "";
       const development = compactText(character.authorAdjustedDevelopment);
-      return `- ${character.name}：${[...parts, development ? `成长方向：${development.slice(0, 480)}` : ""].filter(Boolean).join(" | ")}`;
+      return `- ${character.name}：${[...parts, voiceQuotesText, development ? `成长方向：${development.slice(0, 480)}` : ""].filter(Boolean).join(" | ")}`;
     }),
   ].join("\n");
 }
@@ -394,6 +399,7 @@ export function buildCharacterGuidanceText(writeContext: ChapterWriteContext): s
       const parts = takeUnique([
         guide.isCoreInVolume ? "本卷核心角色" : "本卷辅助角色",
         guide.mindGuidance ? `主观倾向（非客观事实）：${guide.mindGuidance}` : "",
+        guide.verifiedVoiceQuotes?.length ? `已核验声线原句：${guide.verifiedVoiceQuotes.map((q) => `“${compactText(q)}”`).join(" / ")}` : "",
         guide.authorInfluenceGuidance ? `角色对话后确认的软性行为倾向（非客观事实）：${guide.authorInfluenceGuidance}` : "",
         guide.visibleProfileSummary ? `可见表现：${guide.visibleProfileSummary}` : "",
         guide.volumeRoleLabel ? `卷内定位：${guide.volumeRoleLabel}` : "",

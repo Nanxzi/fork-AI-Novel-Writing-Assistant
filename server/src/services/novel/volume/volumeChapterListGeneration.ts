@@ -31,8 +31,9 @@ import {
   resolveVolumeChapterBeatKey,
   setVolumeChapterListPartialStatus,
 } from "./volumeGenerationHelpers";
-import { assessChapterTitleDiversity } from "./chapterTitleDiversity";
+import { assessChapterTitleDiversity, type ReservedChapterTitleEntry } from "./chapterTitleDiversity";
 import { repairSavedChapterTitles } from "./chapterList/repairSavedChapterTitles";
+import { polishVolumeChapterTitles } from "./chapterList/polishChapterTitles";
 import type {
   VolumeGenerateOptions,
   VolumeGenerationNovel,
@@ -322,6 +323,7 @@ async function enforceMergedChapterTitleGate(params: {
   const assessment = assessChapterTitleDiversity(
     sortedChapters.map((chapter) => chapter.title),
     params.writingLanguage,
+    sortedChapters.map((chapter) => chapter.chapterOrder),
   );
   if (!assessment) {
     return;
@@ -344,6 +346,65 @@ async function enforceMergedChapterTitleGate(params: {
   });
 }
 
+function computeVolumeChapterOrderOffset(params: {
+  document: VolumePlanDocument;
+  targetIndex: number;
+  chapterBudgets: number[];
+}): number {
+  if (params.targetIndex <= 0) {
+    return 0;
+  }
+  return params.document.volumes.slice(0, params.targetIndex).reduce((offset, volume, index) => {
+    const plannedCount = inferRequiredChapterCountFromBeatSheet(getBeatSheet(params.document, volume.id));
+    return offset + (Math.max(volume.chapters.length, plannedCount) || params.chapterBudgets[index]);
+  }, 0);
+}
+
+function collectReservedChapterTitles(params: {
+  generationMode: "full_volume" | "single_beat";
+  targetVolume: VolumePlan;
+  targetBeatSheet: VolumeBeatSheet;
+  targetBeatKey: string;
+  beatPlans: BeatGenerationPlan[];
+  preservedBeatBlocks?: GeneratedVolumeChapterBlock[];
+  generatedBlocks: GeneratedVolumeChapterBlock[];
+  chapterOrderOffset: number;
+}): ReservedChapterTitleEntry[] {
+  if (params.generationMode === "single_beat") {
+    return params.targetVolume.chapters
+      .slice()
+      .sort((left, right) => left.chapterOrder - right.chapterOrder)
+      .filter((chapter) => resolveVolumeChapterBeatKey({
+        chapter,
+        volume: params.targetVolume,
+        beatSheet: params.targetBeatSheet,
+      }) !== params.targetBeatKey)
+      .map((chapter) => ({
+        chapterOrder: chapter.chapterOrder,
+        title: chapter.title,
+      }));
+  }
+
+  const startOrderByBeatKey = new Map(
+    params.beatPlans.map((plan) => [plan.beat.key, params.chapterOrderOffset + plan.chapterStartOrder]),
+  );
+  const completedBlocks = [...(params.preservedBeatBlocks ?? []), ...params.generatedBlocks];
+  const entries: ReservedChapterTitleEntry[] = [];
+  for (const block of completedBlocks) {
+    if (block.beatKey === params.targetBeatKey) {
+      continue;
+    }
+    const startOrder = startOrderByBeatKey.get(block.beatKey);
+    block.chapters.forEach((chapter, index) => {
+      entries.push({
+        ...(startOrder != null ? { chapterOrder: startOrder + index } : {}),
+        title: chapter.title,
+      });
+    });
+  }
+  return entries;
+}
+
 async function generateBeatChapterBlock(params: {
   document: VolumePlanDocument;
   workspace: VolumeWorkspace;
@@ -357,17 +418,17 @@ async function generateBeatChapterBlock(params: {
   nextBeat?: VolumeBeat | null;
   previousBeatChapterSummary?: string | null;
   preservedBeatChapterSummary?: string | null;
+  reservedChapterTitles?: ReservedChapterTitleEntry[];
   chapterBudgets: number[];
   writingLanguage?: WritingLanguage;
 }): Promise<GeneratedVolumeChapterBlock> {
   const targetIndex = params.document.volumes.findIndex((volume) => volume.id === params.targetVolume.id);
   // Beat spans use volume-local numbering. Include planned chapters in earlier unfinished volumes.
-  const chapterOrderOffset = targetIndex > 0
-    ? params.document.volumes.slice(0, targetIndex).reduce((offset, volume, index) => {
-      const plannedCount = inferRequiredChapterCountFromBeatSheet(getBeatSheet(params.document, volume.id));
-      return offset + (Math.max(volume.chapters.length, plannedCount) || params.chapterBudgets[index]);
-    }, 0)
-    : 0;
+  const chapterOrderOffset = computeVolumeChapterOrderOffset({
+    document: params.document,
+    targetIndex,
+    chapterBudgets: params.chapterBudgets,
+  });
   const promptInput = {
     novel: params.novel,
     chapterOrderOffset,
@@ -403,9 +464,9 @@ async function generateBeatChapterBlock(params: {
         chapterBudgets: params.chapterBudgets,
         beatChapterEndOrder: params.beatPlan.chapterEndOrder,
       }),
-      reservedChapterTitles: params.targetVolume.chapters
+      reservedChapterTitles: params.reservedChapterTitles ?? params.targetVolume.chapters
         .filter((chapter) => chapter.beatKey !== params.beatPlan.beat.key)
-        .map((chapter) => chapter.title),
+        .map((chapter) => ({ chapterOrder: chapter.chapterOrder, title: chapter.title })),
       characterIds: params.options.entrypoint === "director_next" ? params.novel.characters.map(character => {
         if (!character.id) throw new Error("角色出场初排缺少角色 ID。");
         return character.id;
@@ -581,6 +642,11 @@ export async function generateBeatChunkedChapterList(params: {
   const notifyChapterProgress = async (label: string) => params.notifyPhase(label, {
     volumeId: targetVolume.id, completedChapters, totalChapters, label,
   });
+  const chapterOrderOffset = computeVolumeChapterOrderOffset({
+    document,
+    targetIndex,
+    chapterBudgets,
+  });
   for (const beatPlan of plansToRun) {
     await notifyChapterProgress(
       generationMode === "single_beat"
@@ -589,6 +655,16 @@ export async function generateBeatChunkedChapterList(params: {
     );
 
     const currentBeatIndex = beatPlans.findIndex((plan) => plan.beat.key === beatPlan.beat.key);
+    const reservedChapterTitles = collectReservedChapterTitles({
+      generationMode,
+      targetVolume,
+      targetBeatSheet,
+      targetBeatKey: beatPlan.beat.key,
+      beatPlans,
+      preservedBeatBlocks: fullVolumeResumeState?.preservedBeatBlocks,
+      generatedBlocks,
+      chapterOrderOffset,
+    });
     const generatedBlock = await generateBeatChapterBlock({
       document,
       workspace,
@@ -613,6 +689,7 @@ export async function generateBeatChunkedChapterList(params: {
           targetBeatIndex: currentBeatIndex,
         })
         : null,
+      reservedChapterTitles,
       chapterBudgets,
       writingLanguage,
     });
@@ -678,6 +755,26 @@ export async function generateBeatChunkedChapterList(params: {
         markAsPartial: false,
       },
     );
+    if (options.polishChapterTitles) {
+      const mergedForPolish = rawMergedDocument.volumes.find((volume) => volume.id === targetVolume.id);
+      const generatedBeatKeys = new Set(generatedBlocks.map((block) => block.beatKey));
+      const generatedOrders = (mergedForPolish?.chapters ?? [])
+        .filter((chapter) => chapter.beatKey && generatedBeatKeys.has(chapter.beatKey))
+        .map((chapter) => chapter.chapterOrder);
+      if (mergedForPolish && generatedOrders.length > 0) {
+        const polished = await polishVolumeChapterTitles(rawMergedDocument, mergedForPolish, {
+          ...options,
+          writingLanguage,
+          targetChapterOrders: generatedOrders,
+          nonBlocking: options.entrypoint === "director_next" || options.entrypoint === "jit_route_window",
+          novelMeta: {
+            title: novel.title,
+            genreName: novel.genre?.name ?? null,
+          },
+        });
+        rawMergedDocument = polished.document;
+      }
+    }
   } else if (options.entrypoint === "director_next" && fullVolumeResumeState?.isAlreadyComplete) {
     rawMergedDocument = await repairSavedChapterTitles(chapterListDocument, targetVolume, {
       ...options,
