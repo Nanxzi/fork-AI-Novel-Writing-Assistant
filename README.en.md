@@ -47,21 +47,26 @@ All you need to start is an idea. Director V2 connects your story direction, cha
 
 ## What's new
 
-### 2026-12-21 · v0.9.6
+### 2026-12-21 · v0.9.7
 
-If v0.9.5 won't open, quit Biz Novel Studio if it is running in the background, then download and install v0.9.6 manually from GitHub Releases.
+#### Added
+
+- If the workspace fails to open, recovery checks immediately. Stable builds check for a new release every 30 seconds for the first 30 minutes. You can approve a download, open your data folder, export logs or restart. On Windows, open Biz Novel Studio Repair from Start to download and verify an installer in your browser.
+
+#### Improved
+
+- Desktop update checks now run independently during startup instead of waiting for the main workspace to finish loading, and release builds strictly follow the release update channel.
+- A slow startup now returns to your workspace as soon as it is ready. Recovery links match your system and installation type. During a staged rollout, recovery recommends a new version only when it reaches you. If a release is withdrawn, wait for a newer version before installing.
+- Improved typing responsiveness and draft saving in very long chapters to reduce lag while editing.
 
 #### Fixed
 
-- Fixed a startup issue in desktop v0.9.5 that left the app running in the background without showing the main window.
-
-#### Acknowledgements
-
-- Thanks to @juhuakaipingagier for sharing startup logs, identifying the cause and testing a fix in #489.
+- Locking a chapter after background sync no longer reports a false conflict. If another window saved different text, you can load that version from the director editor while keeping your draft until you choose.
+- Chapter editing and deletion now explain what to do when a chapter is missing, empty, or protected. Large edits keep the last recoverable draft if the new text exceeds the local backup limit.
 
 [Full release history](docs/releases/release-notes.md) · [Character feature plan](docs/plans/character-system-upgrade-plan.md) · [Published desktop installers](https://github.com/ExplosiveCoderflome/AI-Novel-Writing-Assistant/releases/latest)
 
-Check GitHub Releases for **v0.9.6** availability on each platform. `v0.9.4`, `v0.9.3`, `v0.9.2`, `v0.9.1`, `v0.9.0`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, and `v0.8.6` all provide complete five-platform installers, as does `v0.8.5`; `v0.8.4` lacks a Windows build, `v0.8.3` was tagged but its packaging failed so it has no installers, and the annotated `v0.8.2` tag does not correspond to a downloadable release either. See the [full release history](docs/releases/release-notes.md) for features and credits. Development features need to be verified in a source environment.
+Check GitHub Releases for **v0.9.7** availability on each platform. `v0.9.6`, `v0.9.5`, `v0.9.4`, `v0.9.3`, `v0.9.2`, `v0.9.1`, `v0.9.0`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, and `v0.8.6` all provide complete five-platform installers, as does `v0.8.5`; `v0.8.4` lacks a Windows build, `v0.8.3` was tagged but its packaging failed so it has no installers, and the annotated `v0.8.2` tag does not correspond to a downloadable release either. See the [full release history](docs/releases/release-notes.md) for features and credits. Development features need to be verified in a source environment.
 
 ## Sponsors and support
 
