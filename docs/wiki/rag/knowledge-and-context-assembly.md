@@ -39,6 +39,8 @@
 - RAG 质量改动必须有固定评测集做前后对比。评测至少覆盖角色事实、世界规则、章节连续性、风格设定和知识文档五类查询，输出 Hit@K、MRR、Context Precision、Context Recall 和 reranker 平均耗时。
 - Prompt 模板只声明需要哪些上下文；Context Broker / Resolver 负责读取、预算、过滤、摘要和组装。
 - RAG 与上下文组装的失败要在 preview 或 trace 中可解释，不能静默丢 required context。
+- `ContextPolicy.reservedGroupBudgets` 与 `PromptContextRequirement.reservedTokens` 为关键上下文组（如写作的 `rag_context`、拆章的 `previous_beat_chapters` 与 `recent_execution_contracts`）提供独立保底预算：即使 `required` 块已超出主预算，这些组有内容时仍按保底额度保留或安全截断，不再被挤成 0；无内容时占 0 tokens。
+- `HybridRetrievalService.vectorSearch` 与 `GenerationContextAssembler` 不得静默吞掉检索异常；检索失败必须记录结构化警告，并通过 `buildContextBlockWithStatus` 区分 `disabled / injected / empty / degraded_error` 写入上下文门控决策与诊断。
 
 ## 知识库入口的产品表达
 
@@ -109,3 +111,7 @@ Prompt Runner 的默认上下文提供者会加载 RAG 和章节生产能力。�
 - [知识库与向量化管理模块改造历史方案](../../archive/outdated/knowledge-module-plan-implemented-reference.md)
 - [提示词工作台、上下文装配与统一步骤运行时方案](../../plans/prompt-workbench-context-and-step-runtime-plan.md)
 - [README 当前能力说明](../../../README.md)
+
+## 世界与标题的创作要求
+
+世界概念、参考改造、属性、骨架和标题使用同一份结构化创作要求。服务端按题材 ID 从父级到子级合并说明，遇到重复节点停止，旧请求仍能直接传入说明。世界骨架对缺少核对结果或仍有冲突的回答只允许再核对生成一次，JSON 不完整或数量错误不触发这次重试。小说标题从本书读取定位和全书目标，区分作者锁定、AI 建议与未决项。模型负责判断语义冲突，属性、骨架和标题在有要求时须返回核对结果，缺失或存在冲突时不得采纳。

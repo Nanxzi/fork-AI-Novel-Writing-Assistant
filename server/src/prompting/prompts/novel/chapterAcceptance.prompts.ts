@@ -7,9 +7,25 @@ import type { PromptAsset } from "../../core/promptTypes";
 import {renderCacheContextSections} from "../../core/cache";
 import { NOVEL_PROMPT_BUDGETS } from "./promptBudgetProfiles";
 import { CHAPTER_PROSE_QUALITY_AUDIT_RULES } from "@ai-novel/shared/types/chapterProseContract";
+import { resolveLengthBudgetContract } from "@ai-novel/shared/types/chapterLengthControl";
 import { repairVerificationSchema, buildRepairReviewChecklist, validateRepairReview, acceptanceStyleReviewSchema, acceptanceStyleReviewModelSchema, validateAcceptanceStyleReview, recoverAcceptanceStyleReview } from "./acceptance";
 export { ChapterRepairVerificationError } from "./acceptance";
 import { continuityCheckSchema, validateContinuityReview } from "./acceptance";
+
+export const CHAPTER_UNDER_LENGTH_ISSUE_CODES = [
+  "length_under_soft_min",
+  "length_insufficient",
+  "word_count_insufficient",
+  "word_count_too_short",
+] as const;
+
+export const CHAPTER_OVER_LENGTH_ISSUE_CODES = [
+  "length_over_hard_max",
+  "length_over_soft_max",
+  "length_over_limit",
+  "word_count_over_limit",
+  "word_count_too_long",
+] as const;
 
 export const chapterAcceptanceIssueCategorySchema = z.enum([
   "continuity",
@@ -181,10 +197,49 @@ function normalizeMissingObligation(value: unknown): unknown {
   };
 }
 
+function normalizeOptionalRepairDirectiveIssueCode(
+  value: unknown,
+  options?: { stripReservedAdaptationLeak?: boolean },
+): unknown {
+  if (value == null) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    return value;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (
+    options?.stripReservedAdaptationLeak
+    && trimmed.toLowerCase() === ADAPTATION_SOURCE_PROPER_NOUN_LEAK.toLowerCase()
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+const repairDirectiveSchema = z.object({
+  mode: z.preprocess(normalizeRepairMode, z.enum(["patch", "rewrite", "manual"])),
+  target: z.preprocess(normalizeRepairTarget, z.enum(["continuity", "character", "plot", "ending", "voice"])),
+  instruction: z.string().trim().min(1),
+  issueCode: z.preprocess(
+    (value) => normalizeOptionalRepairDirectiveIssueCode(value),
+    z.string().trim().min(1).optional(),
+  ),
+});
+
 const repairDirectiveModelSchema = z.object({
   mode: z.preprocess(normalizeRepairMode, z.enum(["patch", "rewrite", "manual"])),
   target: z.preprocess(normalizeRepairTarget, z.enum(["continuity", "character", "plot", "ending", "voice"])),
   instruction: z.string().trim().min(1),
+  // Keep deterministic adaptation leak code reserved for code-side checks while allowing
+  // all other structured issueCode associations from the model (tolerating null/blank values).
+  issueCode: z.preprocess(
+    (value) => normalizeOptionalRepairDirectiveIssueCode(value, { stripReservedAdaptationLeak: true }),
+    z.string().trim().min(1).optional(),
+  ),
 });
 
 export const chapterAcceptanceAssessmentSchema = z.object({
@@ -212,9 +267,7 @@ export const chapterAcceptanceAssessmentSchema = z.object({
     currentEvidence: z.string().trim().min(1).max(600).optional(),
     fixSuggestion: z.string().trim().min(1),
   }))).default([]),
-  repairDirectives: z.array(repairDirectiveModelSchema.extend({
-    issueCode: z.literal(ADAPTATION_SOURCE_PROPER_NOUN_LEAK).optional(),
-  })).default([]),
+  repairDirectives: z.array(repairDirectiveSchema).default([]),
   missingObligations: z.array(z.preprocess(normalizeMissingObligation, z.object({
     kind: z.preprocess(normalizeMissingObligationKind, z.enum([
       "must_hit_now",
@@ -313,7 +366,7 @@ export const chapterAcceptanceAssessmentPrompt: PromptAsset<
   ChapterAcceptanceModelOutput
 > = {
   id: "novel.chapter.acceptance_assessment",
-  version: "v24",
+  version: "v25",
   cacheBoundary: {messageIndex:0,contentBlockIndex:0},
   taskType: "review",
   mode: "structured",
@@ -350,7 +403,7 @@ export const chapterAcceptanceAssessmentPrompt: PromptAsset<
     placement: "stable_prefix",
     compact: true,
     example: CHAPTER_ACCEPTANCE_EXAMPLE,
-    note: "示例只演示格式，不预设当前章节通过。blockingIssues 项使用 severity/category/code/evidence/fixSuggestion；专项写法 voice 项另须 styleRuleId/layer/canAutoRewrite。repairDirectives 项使用 mode/target/instruction；missingObligations 项使用 kind/summary/evidence。styleReview 不输出 issueCodes，由程序关联同次 voice 问题。存在上一章正文时 continuityChecks 必填 1-2 项并原样复制两章短原句。修文复验按尾部清单输出 repairVerification/currentEvidence。所有判断以当前合同和正文为准。",
+    note: "示例只演示格式，不预设当前章节通过。blockingIssues 项使用 severity/category/code/evidence/fixSuggestion；专项写法 voice 项另须 styleRuleId/layer/canAutoRewrite。repairDirectives 项使用 mode/target/instruction/issueCode（与对应 blockingIssues[].code 一致）；missingObligations 项使用 kind/summary/evidence。styleReview 不输出 issueCodes，由程序关联同次 voice 问题。存在上一章正文时 continuityChecks 必填 1-2 项并原样复制两章短原句。修文复验按尾部清单输出 repairVerification/currentEvidence。所有判断以当前合同和正文为准。",
   },
   outputSchema: chapterAcceptanceModelSchema,
   fallbackRepairPolicy: {maxAttempts: 0},
@@ -405,11 +458,13 @@ export const chapterAcceptanceAssessmentPrompt: PromptAsset<
       "21. 结尾可用未决选择、已建立的代价或明确下一步形成追读钩子；仅因没有新增追兵、反转或更强刺激，不应输出 blockingIssues / repairDirectives。普通表达提升放入 riskTags；确实未兑现本章硬合同仍须报告。",
       "22. 判断秘密泄漏须引用具体正文和 forbidden crossing / protected reveals；角色含糊警告、怀疑或误解不等同于对方已知秘密。若歧义会导致读者误判关键事实，说明冲突和必须明确的范围，避免把推测当成已发生的泄漏。",
       "23. 检查完整合同与正文后一次列齐需立即修复的缺口；同一缺口保持含义明确的 code，不用不同措辞制造新问题。summary、decisionReason 和指令简短，证据引用足以定位的句段，避免多字段重复长篇解释。",
+      "24. 比较章尾连续场景的动作、决定和结果。如果同一动作或决定换词再演且没有新后果，或两次总结同一结尾，报告 plot / repeated_ending，给出两处证据和同 issueCode 的局部 patch 指令，保留新增信息。仅此问题用 repairable / patchable_obligation_gap / repair_once，不触发重规划。有意呼应、不同视角带来新信息或决定后的实际行动不算重复。",
       "输出紧凑要求：summary/decisionReason/reason 各用一句短句，证据优先连续复制20-60字的定位原句，不重复整段。跨章核对最多选2项；复验按清单覆盖，保留必要事实，不扩写解释。",
-      "24. 写法检测开启时必须输出 styleReview:{riskScore:0至100整数,summary:简短结论,observations:[]}，不要输出 issueCodes。可局部修文的问题使用 blockingIssues 的 voice 项，完整填写 code/category/severity/evidence/fixSuggestion/styleRuleId/layer/canAutoRewrite；不得省略层次和实例许可。code 是本次问题编号，styleRuleId 才是目录规则 ID，普通合同问题用 null；程序从 voice 项生成报告引用。",
+      "25. 写法检测开启时必须输出 styleReview:{riskScore:0至100整数,summary:简短结论,observations:[]}，不要输出 issueCodes。可局部修文的问题使用 blockingIssues 的 voice 项，完整填写 code/category/severity/evidence/fixSuggestion/styleRuleId/layer/canAutoRewrite；不得省略层次和实例许可。code 是本次问题编号，styleRuleId 才是目录规则 ID，普通合同问题用 null；程序从 voice 项生成报告引用。",
       "叙事层、低风险及禁止自动修文风险只进 observations（最多3条，code/styleRuleId/layer/severity/evidence/reason/fixSuggestion），不安排修文、不重复证据。observations 只记录有原文依据的风险，不写符合规则的表扬，无风险返回 []；鼓励性规则未出现不违规。关闭时 styleReview 为 null。",
-      "25. 写法 voice 项必须用 styleRuleId 引用规则目录中的真实 ID；普通写法合同问题用 null。layer 只用于 voice 项且仅取 surface/discourse/narrative；其他 category 不填写 layer/styleRuleId/canAutoRewrite。autoRewrite=false 的规则只记录风险提醒，不安排修文。专项表达问题不能单独升级为整章重写、人工暂停或 plan_misalignment；事实、保密与章节义务冲突仍按对应合同判断。",
-      "26. 本书设置与章节硬合同优先于参考写法。人称依据叙述正文而非对话、参考书标签或限知范围；第三人称限知仍是第三人称。禁止在总结中未经核对称其为第一人称。",
+      "26. 写法 voice 项必须用 styleRuleId 引用规则目录中的真实 ID；普通写法合同问题用 null。layer 只用于 voice 项且仅取 surface/discourse/narrative；其他 category 不填写 layer/styleRuleId/canAutoRewrite。autoRewrite=false 的规则只记录风险提醒，不安排修文。专项表达问题不能单独升级为整章重写、人工暂停或 plan_misalignment；事实、保密与章节义务冲突仍按对应合同判断。",
+      "27. 本书设置与章节硬合同优先于参考写法。人称依据叙述正文而非对话、参考书标签或限知范围；第三人称限知仍是第三人称。禁止在总结中未经核对称其为第一人称。",
+      "28. 每条对应 blockingIssues 的 repairDirectives 须在 issueCode 中填写对应问题的精确 code；字数或篇幅问题必须使用结构化 code（不足用 length_under_soft_min，超出软上限用 length_over_soft_max，超出硬上限用 length_over_hard_max），对应修文指令须填写相同的 issueCode；剧情/连续性/设定冲突绝不使用上述字数 code。",
       ...(input.styleReviewEnabled ? STYLE_DIAGNOSTIC_RULES : []),
       "正文退化检测边界：",
       "角色位置连续性：若上下文携带正文位置来源，逐角色核对最后确认位置与本章实际出场、移动经过、囚禁/伤势及合理时空衔接。视角切换不搬动未出场角色；回忆、梦境、计划和转述不当作当下出场，地点上下级细化不等于瞬移。明确位置冲突使用 continuity 问题并同时引用来源与当前原句，给出保留情节的现有局部修复指令；不能擅自新增逃脱场景或把局部错位升级为全局重规划。位置未知或没有出场本身不构成缺口。",
@@ -422,7 +477,13 @@ export const chapterAcceptanceAssessmentPrompt: PromptAsset<
       input.styleReviewEnabled && input.expectedNarrativePov
         ? `【叙述人称核对】本书设定=${input.expectedNarrativePov}。styleReview 必须含 perspectiveCheck:{observed:first_person/third_person/mixed/uncertain,evidence:当前叙述正文的连续短原句}。不照抄设定作为观察结论；单个对话或内心引语的我不改变叙述人称。固定人称不符时在 observations 记录 code=narrative_pov_mismatch、layer=narrative；无法确认用 narrative_pov_uncertain。只报告建议，不自动转换整章人称。` : "",
       `章节：第 ${input.chapterOrder} 章 ${input.chapterTitle}`,
-      typeof input.targetWordCount === "number" ? `目标长度：约 ${input.targetWordCount} 字` : "目标长度：未指定",
+      (() => {
+        const lengthBudget = resolveLengthBudgetContract(input.targetWordCount);
+        if (!lengthBudget) {
+          return "目标长度：未指定";
+        }
+        return `目标长度：约 ${lengthBudget.targetWordCount} 字（可接受软区间 ${lengthBudget.softMinWordCount}-${lengthBudget.softMaxWordCount} 字，硬上限 ${lengthBudget.hardMaxWordCount} 字；超出硬上限必须标记篇幅过长并给出压缩建议）`;
+      })(),
       "",
       "分层上下文：",
       renderCacheContextSections(context).dynamic,

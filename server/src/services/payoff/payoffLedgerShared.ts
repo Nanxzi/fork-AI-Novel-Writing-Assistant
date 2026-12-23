@@ -6,6 +6,10 @@ import type {
   PayoffLedgerStatus,
   PayoffLedgerSummary,
 } from "@ai-novel/shared/types/payoffLedger";
+import {
+  resolveBookContractPayoffWindow,
+  type BookContractPayoffSource,
+} from "./sources/bookContractPayoffSources";
 
 type PayoffLedgerRowLike = {
   id: string;
@@ -176,22 +180,167 @@ export function resolvePayoffLedgerSyncLedgerKey(
   return candidates[0]?.ledgerKey ?? item.ledgerKey;
 }
 
+export function mergePreservedBookContractSourceRefs<
+  T extends { kind: string; refId?: string | null },
+>(
+  nextSourceRefs: readonly T[],
+  previousSourceRefs: readonly T[] = [],
+  bookContractPayoffs?: ReadonlyArray<BookContractPayoffSource> | null,
+): T[] {
+  const activeContractRefIds = Array.isArray(bookContractPayoffs)
+    ? new Set(bookContractPayoffs.map((source) => source.refId))
+    : null;
+  const nextRefIds = new Set(
+    nextSourceRefs
+      .map((source) => source.refId?.trim())
+      .filter((refId): refId is string => Boolean(refId)),
+  );
+  const preserved = previousSourceRefs.filter((source) => {
+    const refId = source.refId?.trim();
+    if (!refId || nextRefIds.has(refId)) {
+      return false;
+    }
+    if (activeContractRefIds) {
+      return activeContractRefIds.has(refId);
+    }
+    return refId.startsWith("book_contract.");
+  });
+  return preserved.length > 0 ? [...nextSourceRefs, ...preserved] : [...nextSourceRefs];
+}
+
+export function resolveEffectivePayoffWindow(input: {
+  targetStartChapterOrder?: number | null;
+  targetEndChapterOrder?: number | null;
+  sourceRefs?: ReadonlyArray<{ refId?: string | null }> | null;
+  bookContractPayoffs?: ReadonlyArray<BookContractPayoffSource> | null;
+  outlinePayoffChapterOrders?: readonly number[] | null;
+  previous?: {
+    targetStartChapterOrder?: number | null;
+    targetEndChapterOrder?: number | null;
+  } | null;
+}): {
+  targetStartChapterOrder: number | null;
+  targetEndChapterOrder: number | null;
+} {
+  const outlineOrders = (input.outlinePayoffChapterOrders ?? []).filter(
+    (order): order is number => typeof order === "number" && Number.isFinite(order) && order > 0,
+  );
+  if (outlineOrders.length > 0) {
+    return {
+      targetStartChapterOrder: Math.min(...outlineOrders),
+      targetEndChapterOrder: Math.max(...outlineOrders),
+    };
+  }
+
+  let start = typeof input.targetStartChapterOrder === "number" && Number.isFinite(input.targetStartChapterOrder)
+    ? input.targetStartChapterOrder
+    : null;
+  let end = typeof input.targetEndChapterOrder === "number" && Number.isFinite(input.targetEndChapterOrder)
+    ? input.targetEndChapterOrder
+    : null;
+
+  const contractWindow = resolveBookContractPayoffWindow({
+    sourceRefs: input.sourceRefs,
+    bookContractPayoffs: input.bookContractPayoffs,
+  });
+  if (contractWindow) {
+    if (start == null) {
+      start = contractWindow.targetStartChapterOrder;
+    }
+    if (end == null || end > contractWindow.targetEndChapterOrder) {
+      end = contractWindow.targetEndChapterOrder;
+    }
+    if (start != null && end != null && start > end) {
+      start = Math.min(contractWindow.targetStartChapterOrder, end);
+    }
+    return {
+      targetStartChapterOrder: start,
+      targetEndChapterOrder: end,
+    };
+  }
+
+  const prevStart = typeof input.previous?.targetStartChapterOrder === "number"
+    && Number.isFinite(input.previous.targetStartChapterOrder)
+    ? input.previous.targetStartChapterOrder
+    : null;
+  const prevEnd = typeof input.previous?.targetEndChapterOrder === "number"
+    && Number.isFinite(input.previous.targetEndChapterOrder)
+    ? input.previous.targetEndChapterOrder
+    : null;
+
+  if (start == null && end == null) {
+    start = prevStart;
+    end = prevEnd;
+  } else {
+    if (start == null && prevStart != null && (end == null || prevStart <= end)) {
+      start = prevStart;
+    }
+    if (end == null && prevEnd != null && (start == null || start <= prevEnd)) {
+      end = prevEnd;
+    }
+  }
+
+  if (start != null && end != null && start > end) {
+    start = end;
+  }
+  return {
+    targetStartChapterOrder: start,
+    targetEndChapterOrder: end,
+  };
+}
+
 export function sanitizePayoffLedgerSyncItem<T extends PayoffLedgerSyncCandidate>(item: T): T {
   if (item.currentStatus !== "overdue" || hasExplicitPayoffWindow(item)) {
     return item;
   }
+  const fallbackReason = "AI 对账认为该伏笔已逾期，但缺少明确目标窗口，已按待推进风险继续跟踪。";
   return {
     ...item,
     currentStatus: "pending_payoff",
+    statusReason: item.statusReason?.trim() || fallbackReason,
     riskSignals: dedupeRiskSignals([
       ...item.riskSignals,
       {
         code: "payoff_missing_progress",
         severity: "medium",
-        summary: item.statusReason?.trim()
-          || "AI 对账认为该伏笔已逾期，但缺少明确目标窗口，已按待推进风险继续跟踪。",
+        summary: item.statusReason?.trim() || fallbackReason,
       },
     ]),
+  };
+}
+
+export function applyDeterministicOverdueStatus<
+  T extends Pick<PayoffLedgerSyncCandidate, "currentStatus" | "targetEndChapterOrder" | "statusReason">,
+>(
+  item: T,
+  chapterOrder?: number | null,
+): T {
+  if (
+    chapterOrder == null
+    || !isUnfinishedPayoffStatus(item.currentStatus)
+    || typeof item.targetEndChapterOrder !== "number"
+  ) {
+    return item;
+  }
+  if (item.targetEndChapterOrder >= chapterOrder) {
+    if (item.currentStatus !== "overdue") {
+      return item;
+    }
+    return {
+      ...item,
+      currentStatus: "pending_payoff",
+      statusReason: chapterOrder <= 0
+        ? `目标兑现窗口截止第 ${item.targetEndChapterOrder} 章，当前尚未写出正文，仍处于待兑现阶段。`
+        : `目标兑现窗口截止第 ${item.targetEndChapterOrder} 章，当前已推进至第 ${chapterOrder} 章，仍处于待兑现阶段。`,
+    };
+  }
+  const overdueReason = `目标兑现窗口截止第 ${item.targetEndChapterOrder} 章，当前已推进至第 ${chapterOrder} 章，仍未兑现。`;
+  return {
+    ...item,
+    currentStatus: "overdue",
+    statusReason: item.currentStatus === "overdue"
+      ? (item.statusReason?.trim() || overdueReason)
+      : overdueReason,
   };
 }
 
@@ -254,8 +403,8 @@ export function classifyPayoffLedgerItems(
   // replan before the promised chapter has actually completed.
   const overdueItems = items.filter((item) => isPayoffOverdueAtChapter(item, chapterOrder));
   const pendingItems = items.filter((item) => (
-    isPendingLike(item.currentStatus)
-    || (item.currentStatus === "overdue" && !isPayoffOverdueAtChapter(item, chapterOrder))
+    !isPayoffOverdueAtChapter(item, chapterOrder)
+    && (isPendingLike(item.currentStatus) || item.currentStatus === "overdue")
   ));
   const urgentItems = pendingItems.filter((item) => isUrgent(item, chapterOrder));
   const paidOffItems = items.filter((item) => item.currentStatus === "paid_off");
@@ -271,12 +420,29 @@ export function isPayoffOverdueAtChapter(
   item: Pick<PayoffLedgerItem, "currentStatus" | "targetEndChapterOrder">,
   chapterOrder?: number | null,
 ): boolean {
+  if (!isUnfinishedPayoffStatus(item.currentStatus)) {
+    return false;
+  }
+  if (
+    chapterOrder != null
+    && typeof item.targetEndChapterOrder === "number"
+    && item.targetEndChapterOrder < chapterOrder
+  ) {
+    return true;
+  }
   return item.currentStatus === "overdue"
     && (
       chapterOrder == null
       || item.targetEndChapterOrder == null
       || item.targetEndChapterOrder < chapterOrder
     );
+}
+
+export function projectPayoffLedgerItemForChapter(
+  item: PayoffLedgerItem,
+  chapterOrder?: number | null,
+): PayoffLedgerItem {
+  return applyDeterministicOverdueStatus(item, chapterOrder);
 }
 
 export function buildPayoffLedgerSummary(
@@ -299,7 +465,8 @@ export function buildPayoffLedgerResponse(
   items: PayoffLedgerItem[],
   chapterOrder?: number | null,
 ): PayoffLedgerResponse {
-  const orderedItems = items.slice().sort((left, right) => {
+  const projectedItems = items.map((item) => projectPayoffLedgerItemForChapter(item, chapterOrder));
+  const orderedItems = projectedItems.slice().sort((left, right) => {
     const leftPriority = left.currentStatus === "overdue" ? 0 : left.currentStatus === "pending_payoff" ? 1 : left.currentStatus === "hinted" ? 2 : left.currentStatus === "setup" ? 3 : left.currentStatus === "paid_off" ? 4 : 5;
     const rightPriority = right.currentStatus === "overdue" ? 0 : right.currentStatus === "pending_payoff" ? 1 : right.currentStatus === "hinted" ? 2 : right.currentStatus === "setup" ? 3 : right.currentStatus === "paid_off" ? 4 : 5;
     if (leftPriority !== rightPriority) {
@@ -354,6 +521,8 @@ export function buildSyntheticPayoffIssues(
     }
   }
 
+  const overdueLedgerKeys = new Set(classified.overdueItems.map((item) => item.ledgerKey));
+
   for (const item of items) {
     for (const signal of item.riskSignals) {
       if (
@@ -361,6 +530,9 @@ export function buildSyntheticPayoffIssues(
         && signal.code !== "payoff_regressed"
         && signal.code !== "payoff_missing_progress"
       ) {
+        continue;
+      }
+      if (signal.code === "payoff_missing_progress" && overdueLedgerKeys.has(item.ledgerKey)) {
         continue;
       }
       issues.push({

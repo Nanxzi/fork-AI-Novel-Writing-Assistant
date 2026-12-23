@@ -14,7 +14,8 @@ export function buildNovelCreatePayload(basicForm: NovelBasicFormState) {
     commercialTags: commercialTags.length > 0 ? commercialTags : undefined,
     genreId: basicForm.genreId || undefined,
     primaryStoryModeId: basicForm.primaryStoryModeId || undefined,
-    secondaryStoryModeId: basicForm.secondaryStoryModeId || undefined,
+    secondaryStoryModeId: basicForm.secondaryStoryModeId || null,
+    powerSystemPreference: "none" as const,
     worldId: basicForm.worldId || undefined,
     writingLanguage: basicForm.writingLanguage,
     writingMode: basicForm.writingMode,
@@ -30,7 +31,7 @@ export function buildNovelCreatePayload(basicForm: NovelBasicFormState) {
     projectStatus: basicForm.projectStatus,
     storylineStatus: basicForm.storylineStatus,
     outlineStatus: basicForm.outlineStatus,
-    resourceReadyScore: basicForm.resourceReadyScore,
+    resourceReadyScore: basicForm.resourceReadyScore ?? undefined,
     sourceNovelId: basicForm.writingMode === "continuation" && basicForm.continuationSourceType === "novel"
       ? (basicForm.sourceNovelId || undefined)
       : undefined,

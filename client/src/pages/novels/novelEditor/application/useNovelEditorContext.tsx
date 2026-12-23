@@ -37,7 +37,7 @@ import { EMPTY_DIRECTOR_FOLLOW_MEMORY } from "../../stores/structuredOutlineDire
 import { buildVolumeSyncPreview, type ExistingOutlineChapter, type VolumeSyncOptions } from "../../volumePlan.utils";
 import { resolveActiveStructuredOutlineChapterId } from "../director/stateProjection";
 import { parsePipelineBackgroundActivities } from "../production/backgroundActivities";
-import { createDownload } from "../infrastructure/download";
+import { saveNovelExport } from "../infrastructure/download";
 
 export function useNovelEditorContext() {
   const { id = "" } = useParams();
@@ -175,13 +175,9 @@ export function useNovelEditorContext() {
     queryFn: () => getChapterStateSnapshot(id, selectedChapterId),
     enabled: Boolean(id && selectedChapterId),
   });
-  const payoffLedgerChapterOrder = useMemo(() => {
-    const orders = novelDetailQuery.data?.data?.chapters?.map((chapter) => chapter.order) ?? [];
-    return orders.length > 0 ? Math.max(...orders) : undefined;
-  }, [novelDetailQuery.data?.data?.chapters]);
   const payoffLedgerQuery = useQuery({
-    queryKey: queryKeys.novels.payoffLedger(id, payoffLedgerChapterOrder),
-    queryFn: () => getNovelPayoffLedger(id, payoffLedgerChapterOrder),
+    queryKey: queryKeys.novels.payoffLedger(id),
+    queryFn: () => getNovelPayoffLedger(id),
     enabled: Boolean(id && shouldLoadPayoffLedger),
   });
   const characterResourcesQuery = useQuery({
@@ -328,13 +324,17 @@ export function useNovelEditorContext() {
     }) => {
       const exported = await downloadNovelExport(id, input.format, input.scope, input.novelTitle);
       return {
-        ...exported,
+        result: await saveNovelExport(exported),
         scope: input.scope,
         format: input.format,
       };
     },
-    onSuccess: ({ blob, fileName, scope }) => {
-      createDownload(blob, fileName);
+    onSuccess: ({ result, scope }) => {
+      if (result === "cancelled") return;
+      if (result === "saved") {
+        toast.success(uiI18n.t("presentation.exportSaved", {ns: "novelList"}));
+        return;
+      }
       toast.success(scope === "full" ? uiI18n.t("presentation.fullBookExportStarted", {ns: "novelEditor"}) : uiI18n.t("presentation.currentStepExportStarted", {ns: "novelEditor"}));
     },
     onError: (error) => {
@@ -781,7 +781,6 @@ export function useNovelEditorContext() {
     switchToSimpleMutation,
     qualityReportQuery,
     volumeWorkspaceQuery,
-    payoffLedgerChapterOrder,
     chapterResourceContextQuery,
     chapterTimelineQuery,
     worldListQuery,

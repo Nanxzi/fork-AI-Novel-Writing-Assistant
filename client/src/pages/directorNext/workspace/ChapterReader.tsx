@@ -24,6 +24,7 @@ import { beatSelection } from "./planning";
 import type { DirectorGenerationSnapshot } from "@ai-novel/shared/types/director/generation";
 import { ReadingDisplaySettings, readingTextStyle, type ReadingDisplayPreferences } from "./reading";
 import { InlineChapterBodyEditor } from "./editing/InlineChapterBodyEditor";
+import { useDraftWordCount } from "@/pages/novels/components/chapterEditor/largeDocument";
 import { SelectionFeedbackPanel } from "./editing/SelectionFeedbackPanel";
 import { BookFeedbackRulesDrawer } from "./editing/BookFeedbackRulesDrawer";
 import { ChapterVersionsDialog } from "./history/ChapterVersionsDialog";
@@ -72,6 +73,7 @@ export function ChapterReader({
   onRetryLoadProse,
   onInlineSaved,
   onInlineEditingChange,
+  registerLeaveGuard,
   initialSelectionAnchor = null,
   onSelectionAnchorChange,
 }: {
@@ -100,6 +102,7 @@ export function ChapterReader({
   onRetryLoadProse?: () => void;
   onInlineSaved?: (chapterId: string) => Promise<void> | void;
   onInlineEditingChange?: (active: boolean) => void;
+  registerLeaveGuard?: (guard: (() => boolean) | null) => void;
   initialSelectionAnchor?: SavedProseSelectionAnchor | null;
   onSelectionAnchorChange?: (anchor: SavedProseSelectionAnchor | null) => void;
 }) {
@@ -215,6 +218,20 @@ export function ChapterReader({
     draftContent,
     onRestoreDraft: handleRestoreLocalDraft,
   });
+
+  useEffect(() => {
+    if (!registerLeaveGuard) return;
+    registerLeaveGuard(() => {
+      if (!isEditing || !dirty) {
+        return true;
+      }
+      const flushResult = editorSession.persistDraftNow();
+      return flushResult.ok;
+    });
+    return () => {
+      registerLeaveGuard(null);
+    };
+  }, [dirty, editorSession.persistDraftNow, isEditing, registerLeaveGuard]);
 
   // Highlight last saved reading selection anchor once on chapter open if the paragraph still matches.
   const appliedInitialAnchorRef = useRef(false);
@@ -643,8 +660,9 @@ export function ChapterReader({
     setIsEditing(false);
   }
 
+  const draftWordCount = useDraftWordCount(isEditing ? draftContent : "", edition.content ?? "");
   const displayWordCount = isEditing
-    ? draftContent.replace(/\s/g, "").length
+    ? draftWordCount
     : live
       ? live.content.replace(/\s/g, "").length
       : edition.wordCount;

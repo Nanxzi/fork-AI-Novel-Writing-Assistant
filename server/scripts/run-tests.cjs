@@ -18,6 +18,9 @@ const testIsolationFlag = nodeTestHelp.includes("--test-isolation")
 const pgLiveTests = new Set(["pgCloudAcceptance.harness.test.js"]);
 
 const integrationTests = new Set([
+  "bookProgressSqlite.test.js",
+  "manualOpeningRetrySqlite.test.js",
+  "creativeRequirementsSqlite.test.js",
   "novelWritingLanguageHttpSqlite.test.js",
   "novelWritingLanguageBookPrompts.test.js",
   "novelWritingLanguageSnapshotsSqlite.test.js",
@@ -52,6 +55,9 @@ const integrationTests = new Set([
   "shortStoryStructuredDiagnostics.test.js",
   "manualChapterSaveSqlite.test.js",
   "chapterCommitFenceSqlite.test.js",
+  "chapterDelayedAcceptanceConsistencySqlite.test.js",
+  "chapterGenerationOwnershipSqlite.test.js",
+  "payoffLedgerProgressAndConflictsSqlite.test.js",
   "chapterStageCheckpointSqlite.test.js",
   "chapterAuthorProvenanceSqlite.test.js",
   "humanStyleFeedbackSqlite.test.js",
