@@ -18,6 +18,10 @@ const testIsolationFlag = nodeTestHelp.includes("--test-isolation")
 const pgLiveTests = new Set(["pgCloudAcceptance.harness.test.js"]);
 
 const integrationTests = new Set([
+  "bookAnalysisTaskRecoverySqlite.test.js",
+  "bookAnalysisCompletionSqlite.test.js",
+  "bookAnalysisBudgetAndUsageSqlite.test.js",
+  "bookAnalysisChapterAndAppearanceSqlite.test.js",
   "bookProgressSqlite.test.js",
   "manualOpeningRetrySqlite.test.js",
   "creativeRequirementsSqlite.test.js",
@@ -52,6 +56,9 @@ const integrationTests = new Set([
   "productionKernelPreparationNativeSqlite.test.js",
   "productionKernelBatchExecutionSqlite.test.js",
   "shortStoryRevisionRecovery.test.js",
+  "shortStoryManualEditFailure532.test.js",
+  "shortStoryConfirmCompensation.test.js",
+  "shortStoryLeaseRecovery533.test.js",
   "shortStoryStructuredDiagnostics.test.js",
   "manualChapterSaveSqlite.test.js",
   "chapterCommitFenceSqlite.test.js",
@@ -96,10 +103,12 @@ const integrationTests = new Set([
   "novelWorkflowRuntime.test.js",
   "p0bRealPrismaChain.test.js",
   "marketRadarRepeatAnalysis.test.js",
+  "marketRadarReliability543_551.test.js",
   "prompting-governance.test.js",
   "prompting.test.js",
   "promptWorkbench.test.js",
   "ragCompatibilityBootstrap.test.js",
+  "knowledgeCrossBookIsolation496.test.js",
   "runtimeMigrations.test.js",
   "issue414BetaIntegrationSqlite.test.js",
   "issue450ArtifactStatusSqlite.test.js",

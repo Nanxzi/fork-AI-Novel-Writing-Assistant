@@ -27,6 +27,7 @@ import {
 import {
   extractLlmTokenUsage,
   mergeStreamTokenUsage,
+  sumTokenUsage,
   type LlmTokenUsageSnapshot,
 } from "../../llm/usageTracking";
 import { logMemoryUsage } from "../../runtime/memoryTelemetry";
@@ -45,6 +46,7 @@ import {
 import type {
   PromptAsset,
   PromptContextBlock,
+  PromptExecutionMeta,
   PromptExecutionOptions,
   PromptInvocationMeta,
   PromptRenderContext,
@@ -496,15 +498,21 @@ function buildPromptRunResult<T>(input: {
   context: PromptRenderContext;
   provider?: LLMProvider;
   model?: string;
+  resolvedProvider?: LLMProvider;
+  resolvedModel?: string;
+  fallbackUsed?: boolean;
   latencyMs: number;
   invocation: PromptInvocationMeta;
   renderedPromptChars?: number;
   tokenUsage?: LlmTokenUsageSnapshot | null;
   postValidateFailureRecovered?: boolean;
 }): PromptRunResult<T> {
-  const meta = {
+  const meta: PromptExecutionMeta = {
     provider: input.provider,
     model: input.model,
+    ...(input.resolvedProvider ? { resolvedProvider: input.resolvedProvider } : {}),
+    ...(input.resolvedModel ? { resolvedModel: input.resolvedModel } : {}),
+    ...(typeof input.fallbackUsed === "boolean" ? { fallbackUsed: input.fallbackUsed } : {}),
     latencyMs: input.latencyMs,
     invocation: input.invocation,
     tokenUsage: input.tokenUsage ?? null,
@@ -557,10 +565,12 @@ async function resolveStructuredOutput<I, O, R = O>(input: {
   output: O;
   invocation: PromptInvocationMeta;
   postValidateFailureRecovered: boolean;
+  finalResult: StructuredInvokeResult<R>;
 }> {
   const asset = input.asset as PromptAsset<unknown, unknown, unknown>;
   let currentMessages = input.baseMessages;
   let currentResult = input.initialResult;
+  let totalTokenUsage: LlmTokenUsageSnapshot | null = currentResult.tokenUsage ?? null;
   let totalRepairAttempts = currentResult.repairAttempts;
   let repairUsed = currentResult.repairUsed;
   let semanticRetryAttempts = 0;
@@ -588,6 +598,10 @@ async function resolveStructuredOutput<I, O, R = O>(input: {
           input.options,
         ),
         postValidateFailureRecovered: false,
+        finalResult: {
+          ...currentResult,
+          tokenUsage: totalTokenUsage,
+        },
       };
     } catch (error) {
       await recordStructuredBusinessFailure(currentResult.diagnostics?.attemptId);
@@ -643,7 +657,18 @@ async function resolveStructuredOutput<I, O, R = O>(input: {
               input.options,
             ),
             postValidateFailureRecovered: true,
+            finalResult: {
+              ...currentResult,
+              tokenUsage: totalTokenUsage,
+            },
           };
+        }
+        if (totalTokenUsage && error && typeof error === "object") {
+          try {
+            Object.defineProperty(error, "tokenUsage", { value: totalTokenUsage, configurable: true });
+          } catch {
+            // Ignore non-extensible errors.
+          }
         }
         throw markPromptQualityFailure(error, "post_validate_failed");
       }
@@ -681,37 +706,58 @@ async function resolveStructuredOutput<I, O, R = O>(input: {
         validationError: stringifyPromptError(error),
         attempt: semanticRetryAttempts,
       });
-      currentResult = await promptRunnerStructuredInvoker<R>({
-        label: `${input.asset.id}@${input.asset.version}#semantic-retry-${semanticRetryAttempts}`,
-        provider: input.options?.provider,
-        model: input.options?.model,
-        temperature: input.options?.temperature,
-        reasoningEnabled: input.options?.reasoningEnabled,
-        maxTokens: input.options?.maxTokens,
-        automaticMaxTokens: input.options?.automaticMaxTokens,
-        diagnosticContext: input.options?.structuredDiagnosticContext,
-        transportRetryCount: input.options?.structuredTransportRetryCount,
-        timeoutMs: input.options?.timeoutMs,
-        idleTimeoutMs: input.options?.idleTimeoutMs,
-        signal: input.options?.signal,
-        taskType: input.asset.taskType,
-        messages: currentMessages,
-        schema: input.outputSchema,
-        maxRepairAttempts: Math.min(resolveStructuredRepairAttempts(asset), sharedCorrectionBudget === undefined
-          ? Infinity : Math.max(0, sharedCorrectionBudget - totalRepairAttempts - semanticRetryAttempts)),
-        fallbackMaxRepairAttempts: Math.min(resolveStructuredFallbackRepairAttempts(asset), sharedCorrectionBudget === undefined
-          ? Infinity : Math.max(0, sharedCorrectionBudget - totalRepairAttempts - semanticRetryAttempts)),
-        repairGuidance: resolveStructuredRepairGuidance(asset, input.context.writingLanguage),
-        promptMeta: buildPromptInvocationMeta(
-          asset,
-          input.context,
-          repairUsed,
-          totalRepairAttempts,
-          true,
-          semanticRetryAttempts,
-          input.options,
-        ),
-      });
+      try {
+        currentResult = await promptRunnerStructuredInvoker<R>({
+          label: `${input.asset.id}@${input.asset.version}#semantic-retry-${semanticRetryAttempts}`,
+          provider: input.options?.provider,
+          model: input.options?.model,
+          temperature: input.options?.temperature,
+          reasoningEnabled: input.options?.reasoningEnabled,
+          maxTokens: input.options?.maxTokens,
+          automaticMaxTokens: input.options?.automaticMaxTokens,
+          diagnosticContext: input.options?.structuredDiagnosticContext,
+          transportRetryCount: input.options?.structuredTransportRetryCount,
+          timeoutMs: input.options?.timeoutMs,
+          idleTimeoutMs: input.options?.idleTimeoutMs,
+          signal: input.options?.signal,
+          taskType: input.asset.taskType,
+          messages: currentMessages,
+          schema: input.outputSchema,
+          maxRepairAttempts: Math.min(resolveStructuredRepairAttempts(asset), sharedCorrectionBudget === undefined
+            ? Infinity : Math.max(0, sharedCorrectionBudget - totalRepairAttempts - semanticRetryAttempts)),
+          fallbackMaxRepairAttempts: Math.min(resolveStructuredFallbackRepairAttempts(asset), sharedCorrectionBudget === undefined
+            ? Infinity : Math.max(0, sharedCorrectionBudget - totalRepairAttempts - semanticRetryAttempts)),
+          repairGuidance: resolveStructuredRepairGuidance(asset, input.context.writingLanguage),
+          promptMeta: buildPromptInvocationMeta(
+            asset,
+            input.context,
+            repairUsed,
+            totalRepairAttempts,
+            true,
+            semanticRetryAttempts,
+            input.options,
+          ),
+        });
+      } catch (retryError) {
+        const retryUsage = (retryError as { diagnostics?: { tokenUsage?: LlmTokenUsageSnapshot | null }; tokenUsage?: LlmTokenUsageSnapshot | null })?.diagnostics?.tokenUsage
+          ?? (retryError as { tokenUsage?: LlmTokenUsageSnapshot | null })?.tokenUsage
+          ?? null;
+        const combinedUsage = sumTokenUsage(totalTokenUsage, retryUsage);
+        if (combinedUsage && retryError && typeof retryError === "object") {
+          const structured = retryError as { diagnostics?: { tokenUsage?: LlmTokenUsageSnapshot | null } };
+          if (structured.diagnostics && typeof structured.diagnostics === "object") {
+            structured.diagnostics.tokenUsage = combinedUsage;
+          } else {
+            try {
+              Object.defineProperty(retryError, "tokenUsage", { value: combinedUsage, configurable: true });
+            } catch {
+              // Ignore non-extensible errors.
+            }
+          }
+        }
+        throw retryError;
+      }
+      totalTokenUsage = sumTokenUsage(totalTokenUsage, currentResult.tokenUsage);
       logPromptEvent({
         event: "semantic_retry_done",
         asset: asset as PromptAsset<unknown, unknown, unknown>,
@@ -829,16 +875,20 @@ export async function runStructuredPrompt<I, O, R = O>(input: {
       model: input.options?.model,
       renderedPromptChars,
     });
+    const finalDiagnostics = resolved.finalResult.diagnostics;
     return buildPromptRunResult({
       asset: input.asset as PromptAsset<unknown, unknown, unknown>,
       output: resolved.output,
       context: prepared.context,
       provider: input.options?.provider,
       model: input.options?.model,
+      resolvedProvider: finalDiagnostics?.target?.provider,
+      resolvedModel: finalDiagnostics?.target?.model,
+      fallbackUsed: finalDiagnostics?.fallbackUsed,
       latencyMs: Date.now() - startedAt,
       invocation: resolved.invocation,
       renderedPromptChars,
-      tokenUsage: result.tokenUsage,
+      tokenUsage: resolved.finalResult.tokenUsage ?? result.tokenUsage,
       postValidateFailureRecovered: resolved.postValidateFailureRecovered,
     });
   } catch (error) {
