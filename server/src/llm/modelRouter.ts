@@ -6,10 +6,10 @@ import type {
 } from "@ai-novel/shared/types/novel";
 import {demoModel, isDemoSandbox} from "../platform/deployment/demo/config";
 import { prisma } from "../db/prisma";
+import { isPrismaMissingTableError } from "../db/prismaErrors";
 import {
   getModelRouteReasoningEffort,
   listModelRouteReasoningEfforts,
-  normalizeOptionalReasoningEffortSetting,
   saveModelRouteReasoningEffort,
 } from "../services/settings/ProviderProtocolSettingsService";
 import { PROVIDERS } from "./providers";
@@ -25,7 +25,7 @@ export type TaskType =
   | "chat"
   | "default";
 
-const TASK_TYPE_ALIASES: Partial<Record<TaskType, ModelRouteTaskType>> = {
+export const TASK_TYPE_ALIASES: Partial<Record<TaskType, ModelRouteTaskType>> = {
   outline_planning: "planner",
   chapter_drafting: "writer",
   chapter_review: "review",
@@ -154,7 +154,7 @@ const DEFAULT_ROUTES: Record<ModelRouteTaskType | "default", Omit<ResolvedModel,
   },
 };
 
-function normalizeProviderId(value: string | null | undefined): LLMProvider {
+export function normalizeProviderId(value: string | null | undefined): LLMProvider {
   if (typeof value !== "string") {
     return "deepseek";
   }
@@ -210,6 +210,17 @@ export function toStructuredOutputStrategy(
   return value === "auto" ? null : value;
 }
 
+export function matchesModelRouteIdentity(
+  target: { provider?: string | null; model?: string | null },
+  route: { provider: string; model: string },
+): boolean {
+  const providerMatches = target.provider == null
+    || normalizeProviderId(target.provider) === normalizeProviderId(route.provider);
+  const targetModel = typeof target.model === "string" ? target.model.trim() : "";
+  const modelMatches = target.model == null || targetModel === route.model.trim();
+  return providerMatches && modelMatches;
+}
+
 function applyOverrides(
   base: ResolvedModel,
   userOverride?: {
@@ -221,8 +232,18 @@ function applyOverrides(
     structuredResponseFormat?: ModelRouteStructuredResponseFormat;
   },
 ): ResolvedModel {
+  const identityMatchesRoute = matchesModelRouteIdentity({
+    provider: userOverride?.provider,
+    model: userOverride?.model,
+  }, base);
   const merged: ResolvedModel = {
     ...base,
+    ...(identityMatchesRoute ? {} : {
+      maxTokens: undefined,
+      requestProtocol: "auto",
+      structuredResponseFormat: "auto",
+      reasoningEffort: null,
+    }),
     ...(userOverride?.provider != null && { provider: userOverride.provider }),
     ...(userOverride?.model != null && { model: userOverride.model }),
     ...(userOverride?.temperature != null && { temperature: userOverride.temperature }),
@@ -239,15 +260,16 @@ function applyOverrides(
   return {
     ...merged,
     ...routePreferences,
-    routeMaxTokens: normalizeMaxTokens(base.maxTokens),
+    routeMaxTokens: identityMatchesRoute ? normalizeMaxTokens(base.maxTokens) : undefined,
     maxTokens: normalizeMaxTokens(merged.maxTokens) ?? DEFAULT_MODEL_OUTPUT_TOKENS,
     routeKey: merged.routeKey,
     routeDegraded: merged.routeDegraded,
   };
 }
 
-function normalizeTaskType(taskType: TaskType): ModelRouteTaskType | "default" {
-  const aliased = TASK_TYPE_ALIASES[taskType];
+export function normalizeTaskType(taskType: string): ModelRouteTaskType | "default" {
+  const aliased = Object.prototype.hasOwnProperty.call(TASK_TYPE_ALIASES, taskType)
+    ? TASK_TYPE_ALIASES[taskType as TaskType] : undefined;
   if (aliased) {
     return aliased;
   }
@@ -311,8 +333,10 @@ export async function resolveModel(
       };
       return applyOverrides(resolved, userOverride);
     }
-  } catch {
-    // table may not exist yet
+  } catch (error) {
+    if (!isPrismaMissingTableError(error)) {
+      throw error;
+    }
   }
 
   return applyOverrides({
@@ -356,8 +380,11 @@ export async function listModelRouteConfigs(): Promise<Array<{
         reasoningEffort: effortMap.get(r.taskType) ?? null,
       };
     });
-  } catch {
-    return [];
+  } catch (error) {
+    if (isPrismaMissingTableError(error)) {
+      return [];
+    }
+    throw error;
   }
 }
 
@@ -372,41 +399,41 @@ export async function upsertModelRouteConfig(
     structuredResponseFormat?: string | null;
     reasoningEffort?: ReasoningEffort | null;
   },
+  options: { initializeOnly?: boolean } = {},
 ): Promise<void> {
-  const normalizedTaskType = normalizeTaskType(taskType as TaskType);
-  const provider = normalizeProviderId(data.provider);
-  const normalizedMaxTokens = normalizeMaxTokens(data.maxTokens ?? undefined) ?? null;
-  const {
-    requestProtocol,
-    structuredResponseFormat,
-  } = normalizeRoutePreferences({
-    requestProtocol: data.requestProtocol,
-    structuredResponseFormat: data.structuredResponseFormat,
+  return upsertModelRouteConfigs([{ taskType, data }], options);
+}
+
+export type ModelRouteConfigInput = Parameters<typeof upsertModelRouteConfig>[1];
+
+export async function upsertModelRouteConfigs(
+  routes: Array<{ taskType: string; data: ModelRouteConfigInput }>,
+  options: { initializeOnly?: boolean } = {},
+): Promise<void> {
+  const normalized = routes.map(({ taskType, data }) => {
+    const task = normalizeTaskType(taskType);
+    if (task === "default") {
+      throw new Error(`INVALID_TASK_TYPE: ${taskType}`);
+    }
+    return { taskType: task, data };
   });
-  await prisma.modelRouteConfig.upsert({
-    where: { taskType: normalizedTaskType },
-    create: {
-      taskType: normalizedTaskType,
-      provider,
-      model: data.model,
-      temperature: data.temperature ?? 0.7,
-      maxTokens: normalizedMaxTokens,
-      requestProtocol,
-      structuredResponseFormat,
-    },
-    update: {
-      provider,
-      model: data.model,
-      temperature: data.temperature ?? 0.7,
-      maxTokens: normalizedMaxTokens,
-      requestProtocol,
-      structuredResponseFormat,
-    },
+  await prisma.$transaction(async (tx) => {
+    for (const { taskType, data } of normalized) {
+      const values = {
+        provider: normalizeProviderId(data.provider),
+        model: data.model,
+        temperature: data.temperature ?? 0.7,
+        maxTokens: normalizeMaxTokens(data.maxTokens ?? undefined) ?? null,
+        ...normalizeRoutePreferences(data),
+      };
+      await tx.modelRouteConfig.upsert({
+        where: { taskType },
+        create: { taskType, ...values },
+        update: options.initializeOnly ? {} : values,
+      });
+      if (!options.initializeOnly && data.reasoningEffort !== undefined) {
+        await saveModelRouteReasoningEffort(taskType, data.reasoningEffort, tx);
+      }
+    }
   });
-  if (data.reasoningEffort !== undefined) {
-    await saveModelRouteReasoningEffort(
-      normalizedTaskType,
-      normalizeOptionalReasoningEffortSetting(data.reasoningEffort),
-    );
-  }
 }
