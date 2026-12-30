@@ -7,6 +7,8 @@ import SearchableSelect from "@/components/common/SearchableSelect";
 import { Button } from "@/components/ui/button";
 import { AppDialogContent, Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { ErrorDiagnosticsGuidance } from "@/components/diagnostics";
+import { formatProviderProtocolLabel, inferSuggestedProtocolFromBaseUrl } from "../models/providerPresentation";
 import ProviderRequestLimitFields from "./ProviderRequestLimitFields";
 
 export interface ProviderFormState {
@@ -40,9 +42,16 @@ interface ProviderConfigDialogProps {
   onTest: () => void;
   testDisabled: boolean;
   testResult: string;
+  testFailed?: boolean;
+  testAttempt?: number;
+  recommendedProtocol?: ProviderRequestProtocol | null;
+  onApplyRecommendedProtocol?: (protocol: ProviderRequestProtocol) => void;
   onDeleteCustomProvider: () => void;
   deleteDisabled: boolean;
   deleteLabel: string;
+  requiresNewKeyForBaseUrlChange?: boolean;
+  requiresCustomProviderBaseUrl?: boolean;
+  saveError?: string;
 }
 
 export default function ProviderConfigDialog({
@@ -64,9 +73,16 @@ export default function ProviderConfigDialog({
   onTest,
   testDisabled,
   testResult,
+  testFailed,
+  testAttempt,
+  recommendedProtocol,
+  onApplyRecommendedProtocol,
   onDeleteCustomProvider,
   deleteDisabled,
   deleteLabel,
+  requiresNewKeyForBaseUrlChange = false,
+  requiresCustomProviderBaseUrl = false,
+  saveError = "",
 }: ProviderConfigDialogProps) {
   const { t } = useUiTranslation("settingsPages");
   const primaryModelLabel = t(isCreatingCustomProvider ? "completion.defaultModelOptional" : isCustomDialog ? "completion.defaultModel" : "completion.modelName");
@@ -136,7 +152,9 @@ export default function ProviderConfigDialog({
             <Input
               type="password"
               value={form.key}
-              placeholder={editingConfig?.isConfigured ? uiI18n.t("leaveBlankToKeepTheSavedApiKey", {ns: "settingsPages"}) : uiI18n.t("enterApiKey", {ns: "settingsPages"})}
+              placeholder={editingConfig?.isConfigured && !requiresNewKeyForBaseUrlChange
+                ? uiI18n.t("leaveBlankToKeepTheSavedApiKey", {ns: "settingsPages"})
+                : uiI18n.t("enterApiKey", {ns: "settingsPages"})}
               onChange={(event) => {
                 setForm((prev) => ({ ...prev, key: event.target.value }));
                 if (isCreatingCustomProvider) {
@@ -144,6 +162,11 @@ export default function ProviderConfigDialog({
                 }
               }}
             />
+            {requiresNewKeyForBaseUrlChange ? (
+              <p role="alert" className="text-xs text-destructive">
+                {t("modelManagement.baseUrlChangeRequiresKey")}
+              </p>
+            ) : null}
           </div>
 
           {isCustomDialog ? (
@@ -172,10 +195,15 @@ export default function ProviderConfigDialog({
               value={form.baseURL}
               placeholder={editingConfig?.defaultBaseURL ?? "https://api.example.com/v1"}
               onChange={(event) => {
+                const nextBaseURL = event.target.value;
+                const suggestedProtocol = supportsProtocolSelection ? inferSuggestedProtocolFromBaseUrl(nextBaseURL) : null;
                 setForm((prev) => ({
                   ...prev,
-                  baseURL: event.target.value,
+                  baseURL: nextBaseURL,
                   model: isCreatingCustomProvider ? "" : prev.model,
+                  ...(suggestedProtocol && prev.requestProtocol === "openai_compatible"
+                    ? { requestProtocol: suggestedProtocol }
+                    : {}),
                 }));
                 if (isCreatingCustomProvider) {
                   onClearPreviewModels();
@@ -183,10 +211,15 @@ export default function ProviderConfigDialog({
               }}
             />
             <div className="text-xs text-muted-foreground">
-              {isCreatingCustomProvider
+              {isCustomDialog
                 ? uiI18n.t("enterAnOpenaiCompatibleApiUrlUsuallyEndingIn", {ns: "settingsPages"})
                 : uiI18n.t("leaveBlankToUseTheDefaultUrlACommon", {ns: "settingsPages"})}
             </div>
+            {requiresCustomProviderBaseUrl ? (
+              <p role="alert" className="text-xs text-destructive">
+                {t("modelManagement.apiUrlRequired")}
+              </p>
+            ) : null}
           </div>
 
           {supportsProtocolSelection ? (
@@ -194,17 +227,43 @@ export default function ProviderConfigDialog({
               <div className="text-xs font-medium text-muted-foreground">{uiI18n.t("requestProtocol", {ns: "settingsPages"})}</div>
               <SearchableSelect
                 value={form.requestProtocol}
-                onValueChange={(value) => setForm((prev) => ({
-                  ...prev,
-                  requestProtocol: value as ProviderRequestProtocol,
-                }))}
+                onValueChange={(value) => {
+                  setForm((prev) => ({
+                    ...prev,
+                    requestProtocol: value as ProviderRequestProtocol,
+                  }));
+                  if (isCreatingCustomProvider) {
+                    onClearPreviewModels();
+                  }
+                }}
                 options={[
                   { value: "openai_compatible", label: t("requestProtocolOpenaiCompatibleOption") },
                   { value: "openai_responses", label: t("requestProtocolOpenaiResponsesOption") },
+                  { value: "anthropic", label: t("requestProtocolAnthropicOption") },
                 ]}
                 placeholder={uiI18n.t("requestProtocol", {ns: "settingsPages"})}
               />
               <div className="text-xs text-muted-foreground">{t("requestProtocolHelp")}</div>
+              {inferSuggestedProtocolFromBaseUrl(form.baseURL) === "anthropic" && form.requestProtocol !== "anthropic" ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                  <span>{t("modelManagement.anthropicUrlProtocolHint")}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setForm((prev) => ({ ...prev, requestProtocol: "anthropic" }));
+                      if (isCreatingCustomProvider) {
+                        onClearPreviewModels();
+                      }
+                    }}
+                  >
+                    {t("modelManagement.switchProtocolAction", {
+                      protocol: formatProviderProtocolLabel("anthropic"),
+                    })}
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -285,7 +344,44 @@ export default function ProviderConfigDialog({
             />
           </div>
 
-          {testResult ? <div className="break-words text-sm text-muted-foreground [overflow-wrap:anywhere]">{testResult}</div> : null}
+          {saveError ? (
+            <p role="alert" className="break-words text-sm text-destructive [overflow-wrap:anywhere]">
+              {saveError}
+            </p>
+          ) : null}
+
+          {testResult ? (
+            <div className="space-y-2 break-words text-sm text-muted-foreground [overflow-wrap:anywhere]">
+              <div>{testResult}</div>
+              {recommendedProtocol && recommendedProtocol !== form.requestProtocol && onApplyRecommendedProtocol ? (
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onApplyRecommendedProtocol(recommendedProtocol)}
+                  >
+                    {t("modelManagement.switchProtocolAction", {
+                      protocol: formatProviderProtocolLabel(recommendedProtocol),
+                    })}
+                  </Button>
+                </div>
+              ) : null}
+              {testFailed ? (
+                <ErrorDiagnosticsGuidance
+                  compact
+                  source="provider_dialog_test"
+                  resetKey={`${testAttempt ?? 0}:${testResult}`}
+                  context={{
+                    provider: editingConfig?.provider || "custom_preview",
+                    model: form.model.trim() || null,
+                    requestProtocol: form.requestProtocol,
+                    operation: "llm.test",
+                  }}
+                />
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </AppDialogContent>
     </Dialog>

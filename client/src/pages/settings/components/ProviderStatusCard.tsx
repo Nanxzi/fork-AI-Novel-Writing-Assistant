@@ -1,11 +1,11 @@
 import type { UiMessage } from "@ai-novel/shared/types/api";
-import { modelMessage } from "../models/providerPresentation";
+import { formatProviderProtocolLabel, modelMessage } from "../models/providerPresentation";
 import UiText from "@/components/i18n/LocalizedText";
 import { i18n as uiI18n, useTranslation as useUiTranslation, localizeMessage, toUiText as uiTextValue } from "@/i18n";
 import ModelCompatibilitySection from "./ModelCompatibilitySection";
 import { useState } from "react";
 import { Bot, ChevronDown, Image, RefreshCw, RotateCcw, Trash2, WalletCards, X } from "lucide-react";
-import type { LLMProvider, ReasoningEffort } from "@ai-novel/shared/types/llm";
+import type { LLMProvider, ProviderRequestProtocol, ReasoningEffort } from "@ai-novel/shared/types/llm";
 import type { APIKeyStatus, ProviderBalanceStatus } from "@/api/settings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { AUTO_DIRECTOR_MOBILE_CLASSES } from "@/mobile/autoDirector";
 import { ProviderRequestLimitSummary } from "./ProviderRequestLimitFields";
 import { formatBalanceAmount, formatBalanceTime } from "../settingsFormatters";
+import { ErrorDiagnosticsGuidance } from "@/components/diagnostics";
 
 export interface ProviderCardViewModel {
   provider: APIKeyStatus;
@@ -24,6 +25,10 @@ export interface ProviderCardViewModel {
   isReasoningUpdating: boolean;
   isTesting: boolean;
   testResult?: string;
+  testFailed?: boolean;
+  testAttempt?: number;
+  recommendedProtocol?: ProviderRequestProtocol | null;
+  isSwitchingProtocol?: boolean;
 }
 
 function getBalanceSummary(input: {
@@ -56,6 +61,7 @@ export default function ProviderStatusCard(props: {
   onRefreshBalance: (provider: LLMProvider) => void;
   onSetReasoning: (provider: LLMProvider, reasoningEnabled: boolean, reasoningEffort?: ReasoningEffort | null) => void;
   onSetHiddenModels: (provider: LLMProvider, hiddenModels: string[], message: UiMessage) => void;
+  onApplyRecommendedProtocol?: (provider: LLMProvider, protocol: ProviderRequestProtocol) => void;
   onRemove: () => void;
   isRemoving: boolean;
   isRefreshingModels: boolean;
@@ -69,6 +75,7 @@ export default function ProviderStatusCard(props: {
     onRefreshBalance,
     onSetReasoning,
     onSetHiddenModels,
+    onApplyRecommendedProtocol,
     onRemove,
     isRemoving,
     isRefreshingModels,
@@ -97,6 +104,7 @@ export default function ProviderStatusCard(props: {
             <div className={`font-semibold ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>{provider.name}</div>
             {provider.kind === "custom" ? <Badge variant="outline">{uiI18n.t("customOption", {ns: "settingsPages"})}</Badge> : null}
             {provider.requestProtocol === "openai_responses" ? <Badge variant="outline">Responses</Badge> : null}
+            {provider.requestProtocol === "anthropic" && provider.provider !== "anthropic" ? <Badge variant="outline">Anthropic</Badge> : null}
           </div>
           <div className={`text-xs text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
             {canUseProvider ? uiI18n.t("readyForWritingTasks", {ns: "settingsPages"}) : uiI18n.t("completeSetupToUseThisProviderForWritingTasks", {ns: "settingsPages"})}
@@ -135,8 +143,36 @@ export default function ProviderStatusCard(props: {
       </div>
 
       {item.testResult ? (
-        <div className={`mb-3 rounded-md border bg-background/70 p-3 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
-          {item.testResult}
+        <div className={`mb-3 space-y-2 rounded-md border bg-background/70 p-3 text-sm text-muted-foreground ${AUTO_DIRECTOR_MOBILE_CLASSES.wrapText}`}>
+          <div>{item.testResult}</div>
+          {item.recommendedProtocol && item.recommendedProtocol !== provider.requestProtocol && onApplyRecommendedProtocol ? (
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/60 pt-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={item.isSwitchingProtocol}
+                onClick={() => onApplyRecommendedProtocol(provider.provider, item.recommendedProtocol!)}
+              >
+                {t("modelManagement.switchAndSaveProtocolAction", {
+                  protocol: formatProviderProtocolLabel(item.recommendedProtocol),
+                })}
+              </Button>
+            </div>
+          ) : null}
+          {item.testFailed ? (
+            <ErrorDiagnosticsGuidance
+              compact
+              source="provider_test"
+              resetKey={`${item.testAttempt ?? 0}:${item.testResult ?? ""}`}
+              context={{
+                provider: provider.provider,
+                model: provider.currentModel || null,
+                requestProtocol: provider.requestProtocol,
+                operation: "llm.test",
+              }}
+            />
+          ) : null}
         </div>
       ) : null}
 
@@ -155,7 +191,7 @@ export default function ProviderStatusCard(props: {
         </Button>
       </div>
 
-      <ModelCompatibilitySection key={`${provider.provider}:${provider.currentModel}:${provider.currentBaseURL}`} provider={provider} />
+      <ModelCompatibilitySection key={`${provider.provider}:${provider.currentModel}:${provider.currentBaseURL}:${provider.requestProtocol}`} provider={provider} />
 
       <div className="mt-3 border-t pt-3">
         <button
@@ -211,7 +247,7 @@ export default function ProviderStatusCard(props: {
                 value1: provider.requestProtocol === "openai_responses"
                   ? t("requestProtocolOpenaiResponsesOption")
                   : provider.requestProtocol === "anthropic"
-                    ? "Anthropic"
+                    ? t("requestProtocolAnthropicOption")
                     : t("requestProtocolOpenaiCompatibleOption"),
               }}
             />

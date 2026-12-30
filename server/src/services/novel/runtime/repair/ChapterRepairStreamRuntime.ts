@@ -4,6 +4,7 @@ import type { ReviewIssue } from "@ai-novel/shared/types/novel";
 import type { StreamDoneHelpers } from "../../../../llm/streaming";
 import { prisma } from "../../../../db/prisma";
 import { streamTextPrompt } from "../../../../prompting/core/promptRunner";
+import { getCurrentInvocationChain, runWithCapturedInvocationChain, runWithInvocationChain } from "../../../../llm/compatibility";
 import { withChapterRepairContext } from "../../../../prompting/prompts/novel/chapterLayeredContext";
 import { auditService } from "../../../audit/AuditService";
 import { chapterQualityLoopService } from "../../quality/ChapterQualityLoopService";
@@ -15,13 +16,16 @@ import {
 import { evaluateChapterAcceptance } from "../decision";
 import {
   ChapterContentVersionConflictError,
+  chapterGenerationAttemptGuard,
+  createSupersededGenerationError,
   hashChapterContent,
   isChapterContentVersionConflict,
+  isSupersededGenerationError,
+  type ChapterLifecycleService,
 } from "../lifecycle";
 import type { ChapterArtifactSyncService } from "../ChapterArtifactSyncService";
 import type { ChapterContentFinalizationService } from "../ChapterContentFinalizationService";
 import type { GenerationContextAssembler } from "../GenerationContextAssembler";
-import type { ChapterLifecycleService } from "../lifecycle";
 import { ChapterArtifactSyncBoundaryError } from "../artifactSync/ChapterArtifactSyncResult";
 import {
   ChapterContextAssemblyError,
@@ -47,6 +51,17 @@ export class ChapterRepairStreamRuntime {
   constructor(private readonly deps: ChapterRepairStreamRuntimeDeps) {}
 
   async createRepairStream(
+    novelId: string,
+    chapterId: string,
+    options: RepairOptions = {},
+  ): Promise<{
+    stream: AsyncIterable<BaseMessageChunk>;
+    onDone: (fullContent: string, helpers: StreamDoneHelpers) => Promise<void>;
+  }> {
+    return runWithInvocationChain(() => this.createRepairStreamInChain(novelId, chapterId, options));
+  }
+
+  private async createRepairStreamInChain(
     novelId: string,
     chapterId: string,
     options: RepairOptions = {},
@@ -109,10 +124,11 @@ export class ChapterRepairStreamRuntime {
     });
 
     const baselineContentHash = hashChapterContent(chapter.content ?? "");
+    const invocationChain = getCurrentInvocationChain();
     if (prepared.kind === "no_change") {
       return {
         stream: createSingleChunkStream(prepared.content),
-        onDone: async (_fullContent, helpers) => {
+        onDone: async (_fullContent, helpers) => runWithCapturedInvocationChain(invocationChain, async () => {
           await this.recheckNoChangeRepairResult({
             novelId,
             chapterId,
@@ -124,32 +140,36 @@ export class ChapterRepairStreamRuntime {
             contextPackage: assembledContextPackage,
             helpers,
           });
-        },
+        }),
       };
     }
 
+    const baseline = {
+      expectedContentHash: baselineContentHash,
+      expectedHumanEditedAtIso: chapter.humanEditedAt?.toISOString() ?? null,
+    };
     if (prepared.kind === "patched") {
       return {
         stream: createSingleChunkStream(prepared.content),
-        onDone: async (fullContent: string, helpers: StreamDoneHelpers) => {
+        onDone: async (fullContent: string, helpers: StreamDoneHelpers) => runWithCapturedInvocationChain(invocationChain, async () => {
           await this.finalizeRepairResult({
             novelId,
             chapterId,
             chapterOrder: chapter.order,
             options,
             content: prepared.content.trim() || fullContent,
-            expectedContentHash: baselineContentHash,
+            ...baseline,
             contextPackage: assembledContextPackage,
             helpers,
           });
-        },
+        }),
       };
     }
 
     const streamed = await streamTextPrompt(createHeavyRepairPromptExecution(prepared));
     return {
       stream: streamed.stream as AsyncIterable<BaseMessageChunk>,
-      onDone: async (fullContent: string, helpers: StreamDoneHelpers) => {
+      onDone: async (fullContent: string, helpers: StreamDoneHelpers) => runWithCapturedInvocationChain(invocationChain, async () => {
         const completed = await streamed.complete;
         await this.finalizeRepairResult({
           novelId,
@@ -157,11 +177,11 @@ export class ChapterRepairStreamRuntime {
           chapterOrder: chapter.order,
           options,
           content: completed.output.trim() || fullContent,
-          expectedContentHash: baselineContentHash,
+          ...baseline,
           contextPackage: assembledContextPackage,
           helpers,
         });
-      },
+      }),
     };
   }
 
@@ -229,43 +249,62 @@ export class ChapterRepairStreamRuntime {
       throw new ChapterPatchRepairFailedError("当前章节正文为空，无法完成复审。");
     }
 
+    if (chapterGenerationAttemptGuard.hasTrackedChapter(input.chapterId)) {
+      throw createSupersededGenerationError("本章已有生成或修文任务，已取消更新本次复审结果。");
+    }
+    const attempt = chapterGenerationAttemptGuard.register(input.chapterId);
+    const runSerializedWrite = <T>(operation: () => Promise<T>) => attempt.runSerializedWrite(operation);
     const expectedContentHash = input.expectedContentHash ?? hashChapterContent(input.content);
-    const assertVersionFence = () => this.assertChapterContentHashMatches(
-      input.novelId,
-      input.chapterId,
-      expectedContentHash,
-    );
-    await assertVersionFence();
+    const assertVersionFence = async () => {
+      await attempt.assertOwnership();
+      await this.assertChapterContentHashMatches(
+        input.novelId,
+        input.chapterId,
+        expectedContentHash,
+      );
+    };
 
-    const finalized = await this.deps.contentFinalizationService.finalizeChapterContent({
-      novelId: input.novelId,
-      chapterId: input.chapterId,
-      request: {
-        provider: input.options.provider,
-        model: input.options.model,
-        temperature: input.options.temperature,
-      },
-      contextPackage: input.contextPackage,
-      content: input.content,
-      runId: null,
-      startMs: null,
-      deferArtifactBackgroundSync: true,
-      scheduleDeferredArtifactBackgroundSync: false,
-      deferTerminalCommit: true,
-      assertExecutionOwnership: assertVersionFence,
-    });
-    const recheck = this.evaluateRepairRecheck(input.content, finalized);
-    const { canApproveChapter } = await this.commitRepairRecheckOutcome({
-      novelId: input.novelId,
-      chapterId: input.chapterId,
-      chapterOrder: input.chapterOrder,
-      options: input.options,
-      contextPackage: input.contextPackage,
-      finalized,
-      recheck,
-      expectedContentHash,
-      assertExecutionOwnership: assertVersionFence,
-    });
+    let canApproveChapter: boolean;
+    try {
+      attempt.activate();
+      await assertVersionFence();
+
+      const finalized = await this.deps.contentFinalizationService.finalizeChapterContent({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        request: {
+          provider: input.options.provider,
+          model: input.options.model,
+          temperature: input.options.temperature,
+        },
+        contextPackage: input.contextPackage,
+        content: input.content,
+        runId: null,
+        startMs: null,
+        deferArtifactBackgroundSync: true,
+        scheduleDeferredArtifactBackgroundSync: false,
+        deferTerminalCommit: true,
+        assertExecutionOwnership: assertVersionFence,
+        runSerializedWrite,
+      });
+      const recheck = this.evaluateRepairRecheck(input.content, finalized);
+      ({ canApproveChapter } = await this.commitRepairRecheckOutcome({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        chapterOrder: input.chapterOrder,
+        options: input.options,
+        contextPackage: input.contextPackage,
+        finalized,
+        recheck,
+        expectedContentHash,
+        assertExecutionOwnership: assertVersionFence,
+        runSerializedWrite,
+        onTerminalStatusCommitted: attempt.markTerminalStatusCommitted,
+      }));
+      await attempt.assertOwnership();
+    } finally {
+      attempt.dispose();
+    }
 
     input.helpers.writeFrame({
       type: "run_status",
@@ -285,7 +324,8 @@ export class ChapterRepairStreamRuntime {
     chapterOrder: number;
     options: RepairOptions;
     content: string;
-    expectedContentHash?: string;
+    expectedContentHash: string;
+    expectedHumanEditedAtIso?: string | null;
     contextPackage: GenerationContextPackage;
     helpers: StreamDoneHelpers;
   }): Promise<void> {
@@ -303,21 +343,40 @@ export class ChapterRepairStreamRuntime {
       throw new ChapterPatchRepairFailedError("修复结果为空，未保存章节正文。");
     }
 
-    await this.deps.lifecycleService.saveWorkingContent({
-      novelId: input.novelId,
-      chapterId: input.chapterId,
-      content: repairedContent,
-      generationState: "repaired",
-      ...(input.expectedContentHash !== undefined ? { expectedContentHash: input.expectedContentHash } : {}),
-    });
+    // A repair stream can finish after a new generation has already started.
+    // Never let its late callback take ownership away from that request.
+    if (chapterGenerationAttemptGuard.hasTrackedChapter(input.chapterId)) {
+      throw createSupersededGenerationError("本章已有生成或修文任务，已取消保存本次修复稿。");
+    }
+    const attempt = chapterGenerationAttemptGuard.register(input.chapterId);
+    const runSerializedWrite = <T>(operation: () => Promise<T>) => attempt.runSerializedWrite(operation);
+    const ownership = {
+      assertExecutionOwnership: () => attempt.assertOwnership(),
+      runSerializedWrite,
+    };
+    let saved = false;
     const repairedContentHash = hashChapterContent(repairedContent);
-    const assertVersionFence = () => this.assertChapterContentHashMatches(
-      input.novelId,
-      input.chapterId,
-      repairedContentHash,
-    );
+    const assertVersionFence = async () => {
+      await attempt.assertOwnership();
+      await this.assertChapterContentHashMatches(
+        input.novelId,
+        input.chapterId,
+        repairedContentHash,
+      );
+    };
     let canApproveChapter: boolean;
     try {
+      attempt.activate();
+      await this.deps.lifecycleService.saveWorkingContent({
+        novelId: input.novelId,
+        chapterId: input.chapterId,
+        content: repairedContent,
+        generationState: "repaired",
+        ...(input.expectedContentHash !== undefined ? { expectedContentHash: input.expectedContentHash } : {}),
+        ...(input.expectedHumanEditedAtIso !== undefined ? { expectedHumanEditedAtIso: input.expectedHumanEditedAtIso } : {}),
+        ...ownership,
+      });
+      saved = true;
       const finalized = await this.deps.contentFinalizationService.finalizeChapterContent({
         novelId: input.novelId,
         chapterId: input.chapterId,
@@ -334,6 +393,7 @@ export class ChapterRepairStreamRuntime {
         scheduleDeferredArtifactBackgroundSync: false,
         deferTerminalCommit: true,
         assertExecutionOwnership: assertVersionFence,
+        runSerializedWrite,
       });
       const recheck = this.evaluateRepairRecheck(repairedContent, finalized);
       const { pass } = recheck;
@@ -350,6 +410,7 @@ export class ChapterRepairStreamRuntime {
           provider: input.options.provider,
           model: input.options.model,
           assertExecutionOwnership: assertVersionFence,
+          runSerializedWrite,
         },
       );
       await assertVersionFence();
@@ -367,14 +428,22 @@ export class ChapterRepairStreamRuntime {
         recheck,
         expectedContentHash: repairedContentHash,
         assertExecutionOwnership: assertVersionFence,
+        runSerializedWrite,
+        onTerminalStatusCommitted: attempt.markTerminalStatusCommitted,
       }));
+      await attempt.assertOwnership();
     } catch (error) {
-      await this.recoverPostSaveRepairStatus({
-        novelId: input.novelId,
-        chapterId: input.chapterId,
-        repairedContentHash,
-      });
+      if (saved && attempt.isCurrent() && !attempt.isTerminalStatusCommitted()) {
+        await this.recoverPostSaveRepairStatus({
+          novelId: input.novelId,
+          chapterId: input.chapterId,
+          repairedContentHash,
+          ...ownership,
+        });
+      }
       throw error;
+    } finally {
+      attempt.dispose();
     }
 
     input.helpers.writeFrame({
@@ -392,17 +461,27 @@ export class ChapterRepairStreamRuntime {
     novelId: string;
     chapterId: string;
     repairedContentHash: string;
+    assertExecutionOwnership?: () => Promise<void>;
+    runSerializedWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
   }): Promise<void> {
     if (typeof this.deps.lifecycleService.markChapterStatus !== "function") {
       return;
     }
+    const ownership = {
+      ...(input.assertExecutionOwnership ? { assertExecutionOwnership: input.assertExecutionOwnership } : {}),
+      ...(input.runSerializedWrite ? { runSerializedWrite: input.runSerializedWrite } : {}),
+    };
     try {
       await this.deps.lifecycleService.markChapterStatus(input.chapterId, "needs_repair", {
         expectedCurrentStatus: "generating",
         expectedContentHash: input.repairedContentHash,
+        ...ownership,
       });
       return;
     } catch (error) {
+      if (isSupersededGenerationError(error)) {
+        return;
+      }
       if (!isChapterContentVersionConflict(error)) {
         logPipelineError("Failed to recover chapter status after post-repair finalization failure.", {
           novelId: input.novelId,
@@ -419,10 +498,11 @@ export class ChapterRepairStreamRuntime {
     try {
       await this.deps.lifecycleService.markChapterStatus(input.chapterId, "pending_generation", {
         expectedCurrentStatus: "generating",
-        preserveUsableContentAsReview: true,
+        recoverFromCurrentContent: true,
+        ...ownership,
       });
     } catch (error) {
-      if (!isChapterContentVersionConflict(error)) {
+      if (!isChapterContentVersionConflict(error) && !isSupersededGenerationError(error)) {
         logPipelineError("Failed to release transient generating status after concurrent chapter edit.", {
           novelId: input.novelId,
           chapterId: input.chapterId,
@@ -493,6 +573,8 @@ export class ChapterRepairStreamRuntime {
     recheck: ReturnType<ChapterRepairStreamRuntime["evaluateRepairRecheck"]>;
     expectedContentHash: string;
     assertExecutionOwnership: () => Promise<void>;
+    runSerializedWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
+    onTerminalStatusCommitted?: () => void;
   }): Promise<{ canApproveChapter: boolean }> {
     await input.assertExecutionOwnership();
     if (this.deps.contentFinalizationService.commitFinalizedChapterContent) {
@@ -514,6 +596,8 @@ export class ChapterRepairStreamRuntime {
           needsRepair: !input.recheck.canApproveChapter,
         },
         assertExecutionOwnership: input.assertExecutionOwnership,
+        ...(input.runSerializedWrite ? { runSerializedWrite: input.runSerializedWrite } : {}),
+        ...(input.onTerminalStatusCommitted ? { onTerminalStatusCommitted: input.onTerminalStatusCommitted } : {}),
         commitChapterState: async (committedEvaluation) => {
           await this.recordRepairRecheckOutcome({
             novelId: input.novelId,
@@ -525,6 +609,7 @@ export class ChapterRepairStreamRuntime {
             recheck: input.recheck,
             expectedContentHash: input.expectedContentHash,
             assertExecutionOwnership: input.assertExecutionOwnership,
+            runSerializedWrite: input.runSerializedWrite,
           });
         },
       });
@@ -539,7 +624,9 @@ export class ChapterRepairStreamRuntime {
         recheck: input.recheck,
         expectedContentHash: input.expectedContentHash,
         assertExecutionOwnership: input.assertExecutionOwnership,
+        runSerializedWrite: input.runSerializedWrite,
       });
+      input.onTerminalStatusCommitted?.();
     }
 
     return { canApproveChapter: input.recheck.canApproveChapter };
@@ -555,6 +642,7 @@ export class ChapterRepairStreamRuntime {
     recheck: ReturnType<ChapterRepairStreamRuntime["evaluateRepairRecheck"]>;
     expectedContentHash: string;
     assertExecutionOwnership: () => Promise<void>;
+    runSerializedWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
   }): Promise<{ canApproveChapter: boolean }> {
     const { evaluation, replanRecommendation, canApproveChapter, effectiveScore } = input.recheck;
     const recordQualityAssessment = this.deps.recordQualityAssessment
@@ -581,6 +669,7 @@ export class ChapterRepairStreamRuntime {
       await this.deps.lifecycleService.markGenerationState(input.chapterId, "approved", {
         expectedContentHash: input.expectedContentHash,
         assertExecutionOwnership: input.assertExecutionOwnership,
+        ...(input.runSerializedWrite ? { runSerializedWrite: input.runSerializedWrite } : {}),
       });
       await input.assertExecutionOwnership();
       if (input.options.auditIssueIds?.length) {

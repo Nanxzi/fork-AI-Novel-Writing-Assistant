@@ -3,7 +3,7 @@ import UiText from "@/components/i18n/LocalizedText";
 import { i18n as uiI18n, useTranslation as useUiTranslation, toUiText as uiTextValue } from "@/i18n";
 import { useMemo, useState } from "react";
 import { Plus, PlugZap, ServerCog, Sparkles } from "lucide-react";
-import type { LLMProvider, ReasoningEffort } from "@ai-novel/shared/types/llm";
+import type { LLMProvider, ProviderRequestProtocol, ReasoningEffort } from "@ai-novel/shared/types/llm";
 import type { APIKeyStatus, ProviderBalanceStatus } from "@/api/settings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,10 @@ export default function ProviderSettingsSection(props: {
   isBalanceLoading: boolean;
   testingProvider?: string;
   providerTestResults: Record<string, string>;
+  providerTestFailures?: Record<string, boolean>;
+  providerTestAttempts?: Record<string, number>;
+  providerRecommendedProtocols?: Record<string, ProviderRequestProtocol | null>;
+  switchingProtocolProvider?: string;
   refreshingModelProvider?: string;
   refreshingBalanceProvider?: string;
   reasoningProvider?: string;
@@ -31,6 +35,7 @@ export default function ProviderSettingsSection(props: {
   onRefreshBalance: (provider: LLMProvider) => void;
   onSetReasoning: (provider: LLMProvider, reasoningEnabled: boolean, reasoningEffort?: ReasoningEffort | null) => void;
   onSetHiddenModels: (provider: LLMProvider, hiddenModels: string[], message: UiMessage) => void;
+  onApplyRecommendedProtocol?: (provider: LLMProvider, protocol: ProviderRequestProtocol) => void;
   removingProvider?: string;
 }) {
   useUiTranslation("settingsPages");
@@ -41,6 +46,10 @@ export default function ProviderSettingsSection(props: {
     isBalanceLoading,
     testingProvider,
     providerTestResults,
+    providerTestFailures,
+    providerTestAttempts,
+    providerRecommendedProtocols,
+    switchingProtocolProvider,
     refreshingModelProvider,
     refreshingBalanceProvider,
     reasoningProvider,
@@ -52,6 +61,7 @@ export default function ProviderSettingsSection(props: {
     onRefreshBalance,
     onSetReasoning,
     onSetHiddenModels,
+    onApplyRecommendedProtocol,
     removingProvider,
   } = props;
   const [isAddProviderOpen, setIsAddProviderOpen] = useState(false);
@@ -72,6 +82,10 @@ export default function ProviderSettingsSection(props: {
       isReasoningUpdating: reasoningProvider === provider.provider,
       isTesting: testingProvider === provider.provider,
       testResult: providerTestResults[provider.provider],
+      testFailed: Boolean(providerTestFailures?.[provider.provider]),
+      testAttempt: providerTestAttempts?.[provider.provider],
+      recommendedProtocol: providerRecommendedProtocols?.[provider.provider] ?? null,
+      isSwitchingProtocol: switchingProtocolProvider === provider.provider,
     };
   });
   const visibleViewModels = useMemo(
@@ -117,6 +131,7 @@ export default function ProviderSettingsSection(props: {
             onRefreshBalance={onRefreshBalance}
             onSetReasoning={onSetReasoning}
             onSetHiddenModels={onSetHiddenModels}
+            onApplyRecommendedProtocol={onApplyRecommendedProtocol}
             onRemove={() => onRemoveProvider(item.provider)}
             isRemoving={removingProvider === item.provider.provider}
             isRefreshingModels={refreshingModelProvider === item.provider.provider}

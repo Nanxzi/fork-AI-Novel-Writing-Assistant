@@ -33,6 +33,7 @@ import {
   type ChapterGenerationAttemptGuard,
   type MarkChapterStatusOptions,
 } from "./lifecycle";
+import { getCurrentInvocationChain, runWithCapturedInvocationChain, runWithInvocationChain } from "../../../llm/compatibility";
 
 function linkAbortSignals(
   primary?: AbortSignal,
@@ -114,6 +115,18 @@ export class ChapterStreamGenerationOrchestrator {
     stream: AsyncIterable<BaseMessageChunk>;
     onDone: (fullContent: string, helpers: StreamDoneHelpers) => Promise<void | StreamDonePayload>;
   }> {
+    return runWithInvocationChain(() => this.createChapterStreamInChain(novelId, chapterId, options, config));
+  }
+
+  private async createChapterStreamInChain(
+    novelId: string,
+    chapterId: string,
+    options: ChapterRuntimeRequestInput = {},
+    config: { includeRuntimePackage: boolean; signal?: AbortSignal } = { includeRuntimePackage: false },
+  ): Promise<{
+    stream: AsyncIterable<BaseMessageChunk>;
+    onDone: (fullContent: string, helpers: StreamDoneHelpers) => Promise<void | StreamDonePayload>;
+  }> {
     const requestSignal = config.signal ?? getCurrentRequestAbortSignal?.();
     const attempt = this.attemptGuard.register(chapterId);
     let request: ChapterRuntimeRequestInput;
@@ -137,21 +150,18 @@ export class ChapterStreamGenerationOrchestrator {
         throw createSupersededGenerationError();
       }
       if (entryBaseline) {
-        const postPrepareBaseline = (await this.deps.contentFinalizationService.readChapterProseBaseline?.(novelId, chapterId)) ?? null;
-        const assembledHash = hashChapterContent(assembled.chapter.content);
+        const current = await this.deps.contentFinalizationService.readChapterProseBaseline?.(novelId, chapterId);
+        // Only a confirmed save by an older overlapping request can advance our baseline.
+        // The assembled context must already describe that exact draft.
         if (
-          postPrepareBaseline?.authorProvenance === "human_locked"
-          || assembledHash !== entryBaseline.contentHash
-          || (
-            postPrepareBaseline !== null
-            && (
-              postPrepareBaseline.contentHash !== entryBaseline.contentHash
-              || postPrepareBaseline.humanEditedAtIso !== entryBaseline.humanEditedAtIso
-            )
-          )
+          !current || current.authorProvenance === "human_locked"
+          || current.humanEditedAtIso !== entryBaseline.humanEditedAtIso
+          || hashChapterContent(assembled.chapter.content) !== current.contentHash
+          || (current.contentHash !== entryBaseline.contentHash && !attempt.matchesEarlierDraft(current.contentHash))
         ) {
           throw new ChapterContentVersionConflictError(chapterId);
         }
+        entryBaseline = current;
       }
       attempt.activate(requestSignal);
     } catch (error) {
@@ -173,7 +183,7 @@ export class ChapterStreamGenerationOrchestrator {
     });
     const buildRecoveryStatusOptions = (): MarkChapterStatusOptions => ({
       expectedCurrentStatus: "generating",
-      preserveUsableContentAsReview: true,
+      recoverFromCurrentContent: true,
       assertExecutionOwnership: () => attempt.assertOwnership(),
       runSerializedWrite: (operation) => attempt.runSerializedWrite(operation),
     });
@@ -234,7 +244,8 @@ export class ChapterStreamGenerationOrchestrator {
         ),
       );
     } catch (error) {
-      disposeAttempt();
+      // Activation already retired the previous writer, even when the first write fails.
+      await recoverAbortedOnce();
       throw error;
     }
 
@@ -288,6 +299,7 @@ export class ChapterStreamGenerationOrchestrator {
       throw createAbortedGenerationError();
     }
 
+    const invocationChain = getCurrentInvocationChain();
     return {
       stream: this.guardWriterStream(
         writerResult.stream,
@@ -297,7 +309,7 @@ export class ChapterStreamGenerationOrchestrator {
         recoverAbortedOnce,
         (error) => recoverFailureOnce(error, "stream"),
       ),
-      onDone: async (fullContent: string, helpers: StreamDoneHelpers) => {
+      onDone: async (fullContent: string, helpers: StreamDoneHelpers) => runWithCapturedInvocationChain(invocationChain, async () => {
         const effectiveSignal = helpers.signal ?? requestSignal ?? getCurrentRequestAbortSignal?.();
         const retryAbort = linkAbortSignals(effectiveSignal, attempt.supersededSignal);
         const assertExecutionOwnership = () => attempt.assertOwnership(effectiveSignal);
@@ -333,6 +345,7 @@ export class ChapterStreamGenerationOrchestrator {
           });
           if (normalized.finalContent.trim()) {
             hasPersistedUsableDraft = true;
+            attempt.recordSavedDraft(hashChapterContent(normalized.finalContent));
           }
           await assertExecutionOwnership();
           const generatedContent = normalized.finalContent;
@@ -400,7 +413,7 @@ export class ChapterStreamGenerationOrchestrator {
         } finally {
           retryAbort.dispose();
         }
-      },
+      }),
     };
   }
 
@@ -581,6 +594,26 @@ export class ChapterStreamGenerationOrchestrator {
   }
 
   async generateDraftFromWriter(input: {
+    novelId: string;
+    chapterId: string;
+    request: ChapterRuntimeRequestInput;
+    assembled: AssembledRuntimeChapter;
+    expectedContentHash?: string | null;
+    expectedHumanEditedAtIso?: string | null;
+    signal?: AbortSignal;
+    assertExecutionOwnership?: () => Promise<void>;
+    runSerializedWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
+    onDraftProgress?: (content: string, state: "writing" | "checking") => void;
+  }): Promise<{
+    content: string;
+    lengthControl?: ChapterRuntimePackage["lengthControl"];
+    artifactsAlreadySynced?: boolean;
+    backgroundSyncDeferred?: boolean;
+  }> {
+    return runWithInvocationChain(() => this.generateDraftFromWriterInChain(input));
+  }
+
+  private async generateDraftFromWriterInChain(input: {
     novelId: string;
     chapterId: string;
     request: ChapterRuntimeRequestInput;

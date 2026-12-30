@@ -157,6 +157,7 @@ export const queryKeys = {
   },
   settings: {
     apiKeys: ["settings", "api-keys"] as const,
+    diagnostics: ["settings", "diagnostics"] as const,
     llmSelection: ["settings", "llm-selection"] as const,
     apiKeyBalances: ["settings", "api-key-balances"] as const,
     rag: ["settings", "rag"] as const,
@@ -164,7 +165,9 @@ export const queryKeys = {
     styleEngineRuntime: ["settings", "style-engine-runtime"] as const,
     worldGenerationTimeout: ["settings", "world-generation-timeout"] as const,
     modelRoutes: ["settings", "model-routes"] as const,
+    modelRoutePresets: ["settings", "model-route-presets"] as const,
     modelRouteConnectivity: ["settings", "model-route-connectivity"] as const,
+    routeFallback: ["settings", "route-fallback"] as const,
     structuredFallback: ["settings", "structured-fallback"] as const,
     autoDirectorChannels: ["settings", "auto-director-channels"] as const,
     autoDirectorIssuePolicy: ["settings", "auto-director-issue-policy"] as const,

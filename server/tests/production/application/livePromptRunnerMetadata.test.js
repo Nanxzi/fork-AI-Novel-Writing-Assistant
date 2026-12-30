@@ -4,6 +4,21 @@ const { loadRuntimeSource } = require("../../novelProduction/sourceHarness.cjs")
 
 const { sumTokenUsage } = require("../../../dist/platform/llm/usage/domain/mergeUsage");
 
+// Stubs that return opened.rawStream must dispose the real timeout guard; otherwise
+// each streaming case leaks the default 90s idle setTimeout and the process hangs.
+function streamWithTimeoutGuardDispose(opened) {
+  const rawStream = opened.rawStream;
+  return {
+    async *[Symbol.asyncIterator]() {
+      try {
+        yield* rawStream;
+      } finally {
+        opened.timeoutGuard?.dispose();
+      }
+    },
+  };
+}
+
 function fixture({ failure, primaryUsage = null, retryUsage = null, content = "{}" } = {}) {
   const sessions = [];
   const resolved = {
@@ -38,11 +53,7 @@ function fixture({ failure, primaryUsage = null, retryUsage = null, content = "{
       },
       getResolvedLLMClientOptionsFromInstance: () => resolved,
     },
-    "../../llm/invokeTimeout": {
-      resolveDefaultStreamIdleTimeoutMs: () => undefined,
-      runWithEnforcedTimeout: async ({ run }) => run(undefined, () => {}),
-      createStreamTimeoutController: () => ({ signal: undefined, touchActivity() {}, dispose() {}, raceWithTimeout: value => value }),
-    },
+    "../../llm/invokeTimeout": require("../../../dist/llm/invokeTimeout"),
     "../../llm/compatibility": { createInvocationParseScope: () => ({ run: operation => operation(), save: async () => {} }) },
     "../../llm/structuredInvoke": {
       invokeStructuredLlmDetailed: async () => ({ data: {}, tokenUsage: retryUsage, repairUsed: false, repairAttempts: 0, diagnostics: {} }),
@@ -62,9 +73,75 @@ function fixture({ failure, primaryUsage = null, retryUsage = null, content = "{
     "../../services/novel/novelP0Utils": { toText: value => value || "" },
     "../../services/novel/runtime/chapterContextDeliveryReceipt": { recordChapterContextDeliveryReceipt: async () => {} },
     "../../platform/llm/live/llmLiveSession": { beginLlmLiveSession: input => { sessions.push(input);
-      return { ...liveSession, fail(error) { input.failure = error; }, usage(value) { input.usage = value; } }; } },
+      return { ...liveSession, bindTarget() {}, fail(error) { input.failure = error; }, usage(value) { input.usage = value; } }; } },
+    "../../platform/llm/live/liveConfig": { isLlmLiveFactoryObservationEnabled: () => false },
+    "../../platform/llm/live/liveContext": {
+      runWithActiveLlmLiveSession: (_s, fn) => fn(),
+      runWithLlmLiveAttemptKind: (_k, fn) => fn(),
+    },
+    "../../llm/routeFallbackExecutor": {
+      closeStreamIteratorBounded: async (iterator) => { await iterator?.return?.(); },
+      executeWithRouteFallback: async (input) => {
+        const llm = await input.createLlm(input.primaryProvider, {
+          fallbackProvider: "deepseek",
+          model: input.primaryModel,
+          temperature: input.temperature,
+          reasoningEnabled: input.reasoningEnabled,
+          maxTokens: input.maxTokens,
+          automaticMaxTokens: input.automaticMaxTokens,
+          timeoutMs: input.timeoutMs,
+          taskType: input.taskType,
+          promptMeta: input.promptMeta,
+        });
+        const value = await input.runAttempt(llm, resolved, {
+          provider: resolved.provider, model: resolved.model, isFallback: false,
+          routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null,
+        });
+        return { value, llm, resolved, meta: { resolvedProvider: resolved.provider, resolvedModel: resolved.model, fallbackUsed: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null } };
+      },
+      executeStreamWithRouteFallback: async (input) => {
+        const llm = await input.createLlm(input.primaryProvider, {
+          fallbackProvider: "deepseek",
+          model: input.primaryModel,
+          temperature: input.temperature,
+          reasoningEnabled: input.reasoningEnabled,
+          maxTokens: input.maxTokens,
+          automaticMaxTokens: input.automaticMaxTokens,
+          timeoutMs: input.timeoutMs,
+          taskType: input.taskType,
+          promptMeta: input.promptMeta,
+          ...(input.mode === "structured" ? { executionMode: "structured" } : {}),
+        });
+        const opened = await input.openAttempt(llm, resolved, {
+          provider: resolved.provider, model: resolved.model, isFallback: false,
+          routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null,
+        });
+        const meta = { resolvedProvider: resolved.provider, resolvedModel: resolved.model, fallbackUsed: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null };
+        return {
+          stream: streamWithTimeoutGuardDispose(opened),
+          getMeta: () => meta,
+          getResolved: () => opened.resolved ?? resolved,
+          getState: () => opened.state,
+          initialResolved: opened.resolved ?? resolved,
+          initialState: opened.state,
+        };
+      },
+    },
     "../../llm/reasoning": { ReasoningStreamCollector: class { push() { return ""; } flush() { return ""; } } },
     "./writingLanguageRepair": { resolveStructuredRepairGuidance: () => "" },
+    "./promptInvocationScope": {
+      runWithPromptInvocationScope: (run) => run(),
+      captureCurrentPromptInvocationScope: () => null,
+      resumeCurrentPromptInvocationScope: (_scope, run) => run(),
+      iteratePromptInvocationScope: (_scope, stream) => stream,
+    },
+    "./promptStreamCapture": loadRuntimeSource("../../../prompting/core/promptStreamCapture.ts", {
+      "../../platform/llm/diagnostics/structuredEvidence": { observeStructuredChunk: () => {} },
+      "../../llm/usageTracking": { extractLlmTokenUsage: () => null, mergeStreamTokenUsage: () => primaryUsage },
+      "../../services/novel/novelP0Utils": { toText: value => value || "" },
+      "../../llm/routeFallbackExecutor": { closeStreamIteratorBounded: async (iterator) => { await iterator?.return?.(); } },
+      "../../llm/reasoning": { ReasoningStreamCollector: class { push() { return ""; } flush() { return ""; } } },
+    }),
     "../execution/describePrompt": {
       prepareEffectivePromptExecution: async input => ({
         messages: [{ content: "rendered actual prompt" }],
@@ -81,7 +158,12 @@ function fixture({ failure, primaryUsage = null, retryUsage = null, content = "{
       }),
       preparePromptExecution: () => {}, resolvePromptOverlaysForAsset: () => {},
     },
-    "./promptQualityTelemetry": { recordPromptQualityEvent: () => {} },
+    "../diagnostics/promptRunnerDiagnostics": loadRuntimeSource("../../../prompting/diagnostics/promptRunnerDiagnostics.ts", {
+      "node:crypto": require("node:crypto"),
+      "../../services/novel/novelP0Utils": { toText: value => value || "" },
+      "../../services/novel/runtime/chapterContextDeliveryReceipt": { recordChapterContextDeliveryReceipt: async () => {} },
+      "../core/promptQualityTelemetry": { recordPromptQualityEvent: () => {} },
+    }),
   });
   const asset = { id: "test.live", version: "v1", taskType: "writer", mode: "text", render: () => [{ content: "rendered actual prompt" }] };
   return { runner, asset, sessions, resolved };
@@ -214,11 +296,7 @@ test("real LlmLiveBroker does not double-count empty-stream fallback or semantic
           structuredProfile: { supportsReasoningToggle: true },
         }),
       },
-      "../../llm/invokeTimeout": {
-        resolveDefaultStreamIdleTimeoutMs: () => undefined,
-        runWithEnforcedTimeout: async ({ run }) => run(undefined, () => {}),
-        createStreamTimeoutController: () => ({ signal: undefined, touchActivity() {}, dispose() {}, raceWithTimeout: value => value }),
-      },
+      "../../llm/invokeTimeout": require("../../../dist/llm/invokeTimeout"),
       "../../llm/compatibility": { createInvocationParseScope: () => ({ run: operation => operation(), save: async () => {} }) },
       "../../llm/structuredInvoke": {
         invokeStructuredLlmDetailed: async ({ label }) => {
@@ -247,8 +325,47 @@ test("real LlmLiveBroker does not double-count empty-stream fallback or semantic
       "../../platform/llm/live/llmLiveSession": {
         beginLlmLiveSession: (input) => broker.begin({ label: input.label, mode: input.mode, provider: input.provider, model: input.model }),
       },
+      "../../platform/llm/live/liveConfig": { isLlmLiveFactoryObservationEnabled: () => false },
+      "../../platform/llm/live/liveContext": {
+        runWithActiveLlmLiveSession: (_s, fn) => fn(),
+        runWithLlmLiveAttemptKind: (_k, fn) => fn(),
+      },
+      "../../llm/routeFallbackExecutor": {
+        closeStreamIteratorBounded: async (iterator) => { await iterator?.return?.(); },
+        executeWithRouteFallback: async (input) => {
+          const llm = await input.createLlm(input.primaryProvider, { taskType: input.taskType });
+          const value = await input.runAttempt(llm, undefined, { isFallback: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null });
+          return { value, llm, resolved: undefined, meta: { fallbackUsed: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null } };
+        },
+        executeStreamWithRouteFallback: async (input) => {
+          const llm = await input.createLlm(input.primaryProvider, { taskType: input.taskType, ...(input.mode === "structured" ? { executionMode: "structured" } : {}) });
+          const opened = await input.openAttempt(llm, undefined, { isFallback: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null });
+          const meta = { fallbackUsed: false, routeDegraded: false, routeDegradedReason: null, primaryErrorSummary: null };
+          return {
+            stream: streamWithTimeoutGuardDispose(opened),
+            getMeta: () => meta,
+            getResolved: () => opened.resolved,
+            getState: () => opened.state,
+            initialResolved: opened.resolved,
+            initialState: opened.state,
+          };
+        },
+      },
       "../../llm/reasoning": { ReasoningStreamCollector: class { push() { return ""; } flush() { return ""; } } },
       "./writingLanguageRepair": { resolveStructuredRepairGuidance: () => "" },
+      "./promptInvocationScope": {
+        runWithPromptInvocationScope: (run) => run(),
+        captureCurrentPromptInvocationScope: () => null,
+        resumeCurrentPromptInvocationScope: (_scope, run) => run(),
+        iteratePromptInvocationScope: (_scope, stream) => stream,
+      },
+      "./promptStreamCapture": loadRuntimeSource("../../../prompting/core/promptStreamCapture.ts", {
+        "../../platform/llm/diagnostics/structuredEvidence": { observeStructuredChunk: () => {} },
+        "../../llm/usageTracking": { extractLlmTokenUsage: () => null, mergeStreamTokenUsage: () => primaryCardUsage },
+        "../../services/novel/novelP0Utils": { toText: value => value || "" },
+        "../../llm/routeFallbackExecutor": { closeStreamIteratorBounded: async (iterator) => { await iterator?.return?.(); } },
+        "../../llm/reasoning": { ReasoningStreamCollector: class { push() { return ""; } flush() { return ""; } } },
+      }),
       "../execution/describePrompt": {
         prepareEffectivePromptExecution: async (input) => ({
           messages: [{ content: "rendered prompt" }],
@@ -265,7 +382,12 @@ test("real LlmLiveBroker does not double-count empty-stream fallback or semantic
         }),
         preparePromptExecution: () => {}, resolvePromptOverlaysForAsset: () => {},
       },
-      "./promptQualityTelemetry": { recordPromptQualityEvent: () => {} },
+      "../diagnostics/promptRunnerDiagnostics": loadRuntimeSource("../../../prompting/diagnostics/promptRunnerDiagnostics.ts", {
+        "node:crypto": require("node:crypto"),
+        "../../services/novel/novelP0Utils": { toText: value => value || "" },
+        "../../services/novel/runtime/chapterContextDeliveryReceipt": { recordChapterContextDeliveryReceipt: async () => {} },
+        "../core/promptQualityTelemetry": { recordPromptQualityEvent: () => {} },
+      }),
     });
 
     let validations = 0;

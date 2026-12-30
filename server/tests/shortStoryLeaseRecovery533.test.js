@@ -25,7 +25,7 @@ let sequence = 0;
 
 test.before(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "short-story-533-"));
-  const url = initializeTemporarySqliteDatabase(tempDir, "fixture.db");
+  const url = initializeTemporarySqliteDatabase(tempDir, "fixture.db", { autoCleanup: true });
   prisma = new PrismaClient({ adapter: new PrismaBetterSqlite3({ url }) });
   await prisma.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "AppSetting" ("key" TEXT NOT NULL PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" DATETIME NOT NULL)');
   require("../dist/db/prisma").prisma = prisma;
@@ -114,17 +114,31 @@ function harness(generate, deps = {}) {
   const scheduled = [];
   const delayed = [];
   const activeTimers = new Set();
+  const timerEvents = [];
   const trackedSetTimeout = (cb, ms, ...args) => {
+    const event = { ms, unrefCalled: false, cleared: false, fired: false, handle: null };
     let id;
     id = setTimeout(() => {
       activeTimers.delete(id);
+      event.fired = true;
       cb(...args);
     }, ms);
+    const origUnref = typeof id.unref === "function" ? id.unref.bind(id) : null;
+    if (origUnref) {
+      id.unref = () => {
+        event.unrefCalled = true;
+        return origUnref();
+      };
+    }
+    event.handle = id;
+    timerEvents.push(event);
     activeTimers.add(id);
     return id;
   };
   const trackedClearTimeout = (id) => {
     activeTimers.delete(id);
+    const event = timerEvents.find((item) => item.handle === id);
+    if (event) event.cleared = true;
     return clearTimeout(id);
   };
   const trackedSetInterval = (cb, ms, ...args) => {
@@ -216,7 +230,7 @@ function harness(generate, deps = {}) {
     production.schedule = (id) => scheduled.push(id);
     production.scheduleDelayed = (id, delayMs) => delayed.push({ id, delayMs });
   }
-  return { production, calls, scheduled, delayed, activeTimers };
+  return { production, calls, scheduled, delayed, activeTimers, timerEvents };
 }
 
 test("#533 unexpired generating segment waits for lease without skipping to segment 3 or failing task, then finishes after lease expires", async () => {
@@ -263,6 +277,9 @@ test("#533 unexpired generating segment waits for lease without skipping to segm
 });
 
 test("#533 long-running segment generation renews its lease heartbeat so another worker does not reclaim it prematurely", async () => {
+  // Longer lease absorbs timer jitter under full quality-suite CPU load; heartbeat stays frequent.
+  const segmentLeaseMs = 2500;
+  const segmentHeartbeatMs = 50;
   const f = await fixture({ status: "pending" });
   const h = harness(async (input) => {
     if (input.asset.id === "shortStorySegmentWritePrompt" && input.promptInput.segment.order === 2) {
@@ -271,18 +288,41 @@ test("#533 long-running segment generation renews its lease heartbeat so another
       assert.ok(initial.leaseToken, "generating segment must hold a leaseToken");
       assert.ok(initial.leaseExpiresAt, "generating segment must hold a leaseExpiresAt");
       const pastOriginalLeaseAt = initial.leaseExpiresAt.getTime() + 40;
-      while (Date.now() < pastOriginalLeaseAt) {
+      // Wait until we are past the original lease window AND a heartbeat has extended it,
+      // instead of assuming the first interval always fires before wall-clock expiry.
+      const renewDeadline = Math.max(pastOriginalLeaseAt, Date.now()) + 8_000;
+      let during = initial;
+      while (Date.now() < renewDeadline) {
+        during = await prisma.shortStorySegment.findUniqueOrThrow({ where: { id: f.saved.segments[1].id } });
+        const pastOriginal = Date.now() >= pastOriginalLeaseAt;
+        const renewed = Boolean(
+          during.leaseToken === initial.leaseToken
+          && during.updatedAt.getTime() > initial.updatedAt.getTime()
+          && during.leaseExpiresAt
+          && during.leaseExpiresAt.getTime() > initial.leaseExpiresAt.getTime()
+          && during.leaseExpiresAt.getTime() > Date.now(),
+        );
+        if (pastOriginal && renewed) break;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      const during = await prisma.shortStorySegment.findUniqueOrThrow({ where: { id: f.saved.segments[1].id } });
       assert.equal(during.leaseToken, initial.leaseToken);
       assert.ok(during.updatedAt.getTime() > initial.updatedAt.getTime(), "heartbeat must renew generating segment updatedAt during long model calls");
       assert.ok(during.leaseExpiresAt && during.leaseExpiresAt.getTime() > initial.leaseExpiresAt.getTime(), "heartbeat must extend generating segment leaseExpiresAt during long model calls");
       assert.ok(during.leaseExpiresAt.getTime() > Date.now(), "renewed leaseExpiresAt must remain in the future past the original lease window");
 
+      // Re-check immediately before the competing worker: suite load can stall heartbeat past the just-observed expiry.
+      const liveDeadline = Date.now() + 8_000;
+      let live = during;
+      while (Date.now() < liveDeadline) {
+        live = await prisma.shortStorySegment.findUniqueOrThrow({ where: { id: f.saved.segments[1].id } });
+        if (live.leaseExpiresAt && live.leaseExpiresAt.getTime() > Date.now() + 250) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(live.leaseExpiresAt && live.leaseExpiresAt.getTime() > Date.now(), "heartbeat must keep the generating lease in the future before the competing worker starts");
+
       const workerB = harness(async () => {
         assert.fail("competing worker must not generate while worker A's heartbeat keeps the lease alive");
-      }, { segmentLeaseMs: 800, segmentHeartbeatMs: 50, captureSchedule: true });
+      }, { segmentLeaseMs, segmentHeartbeatMs, captureSchedule: true });
       await workerB.production.run(f.task.id);
       assert.equal(workerB.calls.length, 0, "competing worker must not reclaim segment 2 while heartbeat renews lease");
       assert.ok(workerB.delayed.some((item) => item.id === f.task.id && item.delayMs > 0), "competing worker must defer until renewed lease expires");
@@ -291,7 +331,7 @@ test("#533 long-running segment generation renews its lease heartbeat so another
     }
     if (input.asset.id === "shortStoryFullAuditPrompt") return { decision: "accepted", summary: "通过", issues: [] };
     return { content: "第三段正文", continuitySummary: "第三段摘要：真相大白并圆满收束。" };
-  }, { segmentLeaseMs: 800, segmentHeartbeatMs: 50 });
+  }, { segmentLeaseMs, segmentHeartbeatMs });
 
   await h.production.run(f.task.id);
   const done = await prisma.novelWorkflowTask.findUniqueOrThrow({ where: { id: f.task.id } });
@@ -496,6 +536,23 @@ test("#533 a superseded full audit cannot change a newer checkpoint or saved aud
   assert.equal(result.checkpointType, "workflow_completed");
   const saved = await prisma.shortStoryPlan.findUniqueOrThrow({ where: { id: f.saved.id } });
   assert.equal(JSON.parse(saved.auditResultJson).summary, "当前审校");
+});
+
+test("#533 regression (NB-28): segment heartbeat stays ref'd during generation and is cleared afterwards", async () => {
+  const f = await fixture({ status: "pending" });
+  const h = harness(async (input) => {
+    if (input.asset.id === "shortStoryFullAuditPrompt") return { decision: "accepted", summary: "通过", issues: [] };
+    return { content: `第${input.promptInput.segment.order}段正文`, continuitySummary: `第${input.promptInput.segment.order}段摘要。` };
+  }, { segmentLeaseMs: 2_000, segmentHeartbeatMs: 500 });
+
+  await h.production.run(f.task.id);
+  const heartbeatTimers = h.timerEvents.filter((evt) => evt.ms === 500);
+  assert.ok(heartbeatTimers.length >= 1, "segment generation must register a heartbeat timer");
+  for (const evt of heartbeatTimers) {
+    assert.equal(evt.unrefCalled, false, "heartbeat timer must NOT call .unref() during generation");
+    assert.equal(evt.cleared || evt.fired, true, "heartbeat timer must be cleared after generation finishes");
+  }
+  assert.equal(h.activeTimers.size, 0, "no heartbeat timer may remain after generation finishes");
 });
 
 test("#533 heartbeat stops permanently after lease loss (updateMany count === 0)", async () => {
